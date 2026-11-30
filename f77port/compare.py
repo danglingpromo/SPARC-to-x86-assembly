@@ -1,0 +1,279 @@
+"""Compare a SPARC reference listing against an x86-64 listing.
+
+Produces op-class histograms, leak checks, per-loop-body analysis, and a
+unroll-invariant ratio comparison.  This is the diagnostic heart of the tool.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from collections import Counter
+
+from . import asmparse
+from .asmparse import Kind, Line, SPARC, X86
+from .opclass import OpClass, FP_CLASSES, VARIANCE_CLASSES, classify
+
+
+@dataclass
+class Histogram:
+    counts: Counter = field(default_factory=Counter)
+    total_fp: int = 0
+
+    def add(self, cls: OpClass) -> None:
+        self.counts[cls] += 1
+        if cls in FP_CLASSES:
+            self.total_fp += 1
+
+    def fp_only(self) -> dict[OpClass, int]:
+        return {c: n for c, n in self.counts.items() if c in FP_CLASSES}
+
+
+def histogram(lines: list[Line], dialect: str) -> Histogram:
+    h = Histogram()
+    for ln in lines:
+        if ln.kind is not Kind.INSTR:
+            continue
+        cls = classify(dialect, ln.mnemonic, ln.operands)
+        h.add(cls)
+    return h
+
+
+# ---------------------------------------------------------------------------
+# Loop bodies
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class LoopBody:
+    start_idx: int
+    end_idx: int
+    lines: list[Line]
+    fp_count: int
+
+
+def _branch_target(ln: Line, dialect: str) -> str | None:
+    """Return the branch target label for an unconditional/conditional branch."""
+    if ln.kind is not Kind.INSTR:
+        return None
+    if dialect == SPARC:
+        for op in ln.operands:
+            op = op.strip()
+            if op and not op.startswith("%") and not op[0].isdigit():
+                return op
+        return None
+    # x86 AT&T: target is last operand
+    if not ln.operands:
+        return None
+    t = ln.operands[-1].strip()
+    if t.startswith(".") or t.isidentifier() or t.startswith("."):
+        return t
+    return None
+
+
+def _label_index(lines: list[Line]) -> dict[str, int]:
+    idx: dict[str, int] = {}
+    for i, ln in enumerate(lines):
+        if ln.label:
+            idx.setdefault(ln.label, i)
+    return idx
+
+
+def loop_bodies(lines: list[Line], dialect: str) -> list[LoopBody]:
+    """Find backward branches and return the enclosing bodies.
+
+    A body is the slice ``[label_target_index, branch_index]`` inclusive.
+    """
+    labels = _label_index(lines)
+    bodies: list[LoopBody] = []
+    for i, ln in enumerate(lines):
+        if ln.kind is not Kind.INSTR:
+            continue
+        cls = classify(dialect, ln.mnemonic, ln.operands)
+        if cls is not OpClass.BRANCH:
+            continue
+        target = _branch_target(ln, dialect)
+        if target is None:
+            continue
+        if target not in labels:
+            continue
+        start = labels[target]
+        if start >= i:
+            continue  # not a backward branch
+        body = lines[start:i + 1]
+        h = histogram(body, dialect)
+        if h.total_fp == 0:
+            continue
+        bodies.append(LoopBody(start, i, body, h.total_fp))
+    return bodies
+
+
+def dominant_body(lines: list[Line], dialect: str) -> LoopBody | None:
+    bodies = loop_bodies(lines, dialect)
+    if not bodies:
+        return None
+    return max(bodies, key=lambda b: b.fp_count)
+
+
+# ---------------------------------------------------------------------------
+# Reports
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class LeakReport:
+    leaks: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def clean(self) -> bool:
+        return not self.leaks
+
+
+def leak_check(x86_hist: Histogram) -> LeakReport:
+    """Any VARIANCE_CLASS on the x86 side is a hard failure."""
+    rep = LeakReport()
+    for cls in VARIANCE_CLASSES:
+        n = x86_hist.counts.get(cls, 0)
+        if n:
+            rep.leaks[cls.value] = n
+    return rep
+
+
+@dataclass
+class RatioComparison:
+    sparc: dict[str, int]
+    x86: dict[str, int]
+    sparc_total: int
+    x86_total: int
+    only_in_sparc: list[str] = field(default_factory=list)
+    only_in_x86: list[str] = field(default_factory=list)
+    worst_deviation: float = 0.0
+    deviations: dict[str, float] = field(default_factory=dict)
+    unroll_factor: float = 1.0
+
+    @property
+    def ok(self) -> bool:
+        return (not self.only_in_sparc and not self.only_in_x86
+                and self.worst_deviation <= 0.25)
+
+
+def _shares(d: dict[OpClass, int]) -> dict[str, float]:
+    total = sum(d.values())
+    if total == 0:
+        return {}
+    return {c.value: n / total for c, n in d.items()}
+
+
+def compare_ratios(a: Histogram, b: Histogram) -> RatioComparison:
+    """Compare FP-class *shares* (unroll-invariant)."""
+    fa, fb = a.fp_only(), b.fp_only()
+    sa, sb = _shares(fa), _shares(fb)
+    keys = sorted(set(sa) | set(sb))
+    deviations = {k: abs(sa.get(k, 0.0) - sb.get(k, 0.0)) for k in keys}
+    only_a = [k for k in sa if k not in sb and fa.get(
+        next(c for c in fa if c.value == k), 0) > 0]
+    only_b = [k for k in sb if k not in sa and fb.get(
+        next(c for c in fb if c.value == k), 0) > 0]
+    # robust only-in detection
+    only_a = [k for k in sa if k not in sb and sa[k] > 0.01]
+    only_b = [k for k in sb if k not in sa and sb[k] > 0.01]
+    worst = max(deviations.values()) if deviations else 0.0
+
+    # infer unroll factor from absolute totals of a stable class (FADD usually)
+    unroll = 1.0
+    if fa and fb:
+        tot_a = sum(fa.values())
+        tot_b = sum(fb.values())
+        if tot_b:
+            unroll = tot_a / tot_b
+
+    return RatioComparison(
+        sparc={c.value: n for c, n in fa.items()},
+        x86={c.value: n for c, n in fb.items()},
+        sparc_total=sum(fa.values()),
+        x86_total=sum(fb.values()),
+        only_in_sparc=only_a,
+        only_in_x86=only_b,
+        worst_deviation=worst,
+        deviations=deviations,
+        unroll_factor=unroll,
+    )
+
+
+@dataclass
+class Report:
+    sparc_hist: Histogram
+    x86_hist: Histogram
+    leaks: LeakReport
+    ratios: RatioComparison
+    sparc_loop: LoopBody | None
+    x86_loop: LoopBody | None
+    loop_ratios: RatioComparison | None
+
+    def render(self) -> str:
+        out: list[str] = []
+        out.append("=== f77port comparison report ===")
+        out.append("")
+        out.append("-- whole file, FP classes --")
+        out.append(f"  SPARC total FP ops: {self.sparc_hist.total_fp}")
+        out.append(f"  x86   total FP ops: {self.x86_hist.total_fp}")
+        out.append(f"  inferred unroll factor (SPARC/x86): {self.ratios.unroll_factor:.2f}")
+        out.append("")
+        out.append("  class     SPARC   x86")
+        for k in sorted(set(self.ratios.sparc) | set(self.ratios.x86)):
+            out.append(f"  {k:<9} {self.ratios.sparc.get(k, 0):>6} "
+                       f"{self.ratios.x86.get(k, 0):>6}")
+        out.append("")
+        out.append("-- ratio check (unroll-invariant) --")
+        if self.ratios.ok:
+            out.append(f"  OK: worst class-share deviation "
+                       f"{self.ratios.worst_deviation:.3f}")
+        else:
+            if self.ratios.only_in_sparc:
+                out.append(f"  FAIL: classes only on SPARC side: "
+                           f"{', '.join(self.ratios.only_in_sparc)}")
+            if self.ratios.only_in_x86:
+                out.append(f"  FAIL: classes only on x86 side: "
+                           f"{', '.join(self.ratios.only_in_x86)}")
+            if self.ratios.worst_deviation > 0.25:
+                big = max(self.ratios.deviations.items(), key=lambda kv: kv[1])
+                out.append(f"  FAIL: class {big[0]} share differs by {big[1]:.3f}")
+        out.append("")
+        out.append("-- variance-leak check (x86 must be clean) --")
+        if self.leaks.clean:
+            out.append("  OK: no FMA / x87 / packed / inline-transcendental ops")
+        else:
+            for k, v in self.leaks.leaks.items():
+                out.append(f"  FAIL: {k} x{v} present on x86 side "
+                           f"(fix with -ffp-contract=off / -mfpmath=sse / "
+                           f"-fno-tree-vectorize)")
+        if self.loop_ratios is not None:
+            out.append("")
+            out.append("-- dominant loop body --")
+            out.append(f"  SPARC body lines {self.sparc_loop.start_idx}-"
+                       f"{self.sparc_loop.end_idx}, {self.sparc_loop.fp_count} FP ops")
+            out.append(f"  x86   body lines {self.x86_loop.start_idx}-"
+                       f"{self.x86_loop.end_idx}, {self.x86_loop.fp_count} FP ops")
+            lr = self.loop_ratios
+            state = "OK" if lr.ok else "FAIL"
+            out.append(f"  loop ratio check: {state} "
+                       f"(worst deviation {lr.worst_deviation:.3f})")
+            for k in sorted(set(lr.sparc) | set(lr.x86)):
+                out.append(f"    {k:<9} {lr.sparc.get(k, 0):>6} "
+                           f"{lr.x86.get(k, 0):>6}")
+        return "\n".join(out)
+
+
+def build_report(sparc_text: str, x86_text: str) -> Report:
+    s_lines = asmparse.parse(sparc_text, SPARC)
+    x_lines = asmparse.parse(x86_text, X86)
+    sh = histogram(s_lines, SPARC)
+    xh = histogram(x_lines, X86)
+    leaks = leak_check(xh)
+    ratios = compare_ratios(sh, xh)
+    s_loop = dominant_body(s_lines, SPARC)
+    x_loop = dominant_body(x_lines, X86)
+    loop_ratios = None
+    if s_loop and x_loop:
+        loop_ratios = compare_ratios(histogram(s_loop.lines, SPARC),
+                                     histogram(x_loop.lines, X86))
+    return Report(sh, xh, leaks, ratios, s_loop, x_loop, loop_ratios)
