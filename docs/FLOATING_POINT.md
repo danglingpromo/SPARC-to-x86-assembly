@@ -122,3 +122,41 @@ Uninitialised locals look exactly like floating-point drift (SOLARIS_TRAPS T-02)
 | grows with iterations, chaotic | amplification of any of the above | first divergent iteration |
 | anything at `REAL*16`/`long double` sites | binary128 vs 80-bit | SOLARIS_TRAPS T-07 |
 | identical at `-O0` but differs at `-O1` | UB / uninitialised / aliasing | `-fcheck=all`, valgrind |
+---
+
+## 6. Measured drift over long loops (why the tolerance is not the goal)
+
+`tests/test_high_loop_drift.py` compiles one Fortran source three ways and compares
+results after **10,000 iterations**:
+
+| build | flags |
+|---|---|
+| `ref` | `-O1 -ffp-contract=off -fno-tree-vectorize -mfpmath=sse -march=x86-64` |
+| `fma` | `-O2 -march=native -ffp-contract=fast` (the accidental build) |
+| `split` | the `fma` listing after `f77port normalize` |
+
+Routines and measured results on the validation machine (gfortran 16.2.1, x86-64):
+
+| routine | expression | FMA result | reference result | drift |
+|---|---|---|---|---|
+| `ACCUM` | `s = s + x(i)` (REAL) | identical | identical | 0 |
+| `ITERMAP` | `x = x*a + b` | `3161.4372651029848` | `3161.437265103702` | ~2.3e-13 rel, is `...2a01` vs `...302a` |
+| `VERLET` | `x = x - d*dt` | identical | identical | 0 |
+
+Three things this establishes:
+
+1. **FMA contraction silently moves long-loop results.** `ITERMAP` differs from the
+   second iteration onward; the gap grows with iteration count and is already
+   ~2.3e-13 at 10k. That is *inside* 1e-6 for this map, but it is nonzero and
+   compounding -- in a chaotic or longer-running loop it can and does exceed 1e-6.
+2. **Subtractive loops are unaffected.** `VERLET` has no multiply-add, so no
+   contraction is possible and every build agrees bit for bit. This is why
+   per-file diagnosis matters: not every file is at risk.
+3. **`split` is bit-identical to `ref`.** After normalization the long loop is
+   indistinguishable from the two-rounding reference. The test asserts this
+   directly, so it is a hard guarantee, not an empirical observation.
+
+**Consequence for the port:** do not chase 1e-6 as the target. Aim for the audit
+flag set (which yields bit-identical arithmetic), and treat 1e-6 as the fallback
+tolerance for code you cannot recompile -- for example a third-party `.o` built with
+FMA, or a transcendental-heavy path where only libm differs.
