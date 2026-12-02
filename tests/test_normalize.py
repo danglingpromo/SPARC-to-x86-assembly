@@ -81,9 +81,32 @@ class TestGuard(unittest.TestCase):
         res = normalize.normalize(src, expand_fmas=False)
         self.assertIsNotNone(res.guard)
         self.assertEqual(res.guard.guards_inserted, 1)
-        self.assertIn("stmxcsr\t(%rsp)", res.text)
-        self.assertIn("ldmxcsr\t4(%rsp)", res.text)
-        self.assertIn("ldmxcsr\t(%rsp)", res.text)
+        self.assertIn("stmxcsr\t", res.text)
+        self.assertIn("ldmxcsr\t", res.text)
+        # slots must be frame-relative, below the compiler's own locals
+        self.assertRegex(res.text, r"stmxcsr\t-\d+\(%rbp\)")
+        self.assertRegex(res.text, r"ldmxcsr\t-\d+\(%rbp\)")
+
+    def test_guard_slots_below_compiler_locals(self):
+        """Guard slots must not overlap the compiler's local offsets."""
+        src = (FIX / "sample.x86.s").read_text()
+        res = normalize.normalize(src, expand_fmas=False)
+        import re
+        # the fixture's deepest local is -32(%rbp); guard slots must be below it
+        save_off = int(re.search(r"stmxcsr\t-(\d+)\(%rbp\)", res.text).group(1))
+        self.assertGreaterEqual(save_off, 32 + 12,
+                                "guard slot overlaps compiler locals")
+
+    def test_guard_restore_before_leave(self):
+        """MXCSR must be restored while %rbp still points at our frame."""
+        src = (FIX / "sample.x86.s").read_text()
+        res = normalize.normalize(src, expand_fmas=False)
+        lines = [l.strip() for l in res.text.splitlines()]
+        # find the popq %rbp epilogue (this fixture uses popq, not leave)
+        idx = next(i for i, l in enumerate(lines) if l.startswith("popq\t%rbp")
+                   or l.startswith("pop\t%rbp"))
+        window = " ".join(lines[max(0, idx - 3):idx])
+        self.assertIn("ldmxcsr", window)
 
     def test_guard_balanced(self):
         src = (FIX / "sample.x86.s").read_text()
@@ -92,11 +115,23 @@ class TestGuard(unittest.TestCase):
                          res.text.count("addq\t$16, %rsp"))
 
     def test_guard_mask_values(self):
-        """The mask must clear the rounding field (0x6000) and set FTZ|DAZ."""
+        """The guard must clear FTZ (bit 15), DAZ (bit 6) and rounding (13-14)."""
         src = (FIX / "sample.x86.s").read_text()
         res = normalize.normalize(src, expand_fmas=False)
-        self.assertIn("orl\t$0x8040, %eax", res.text)
-        self.assertIn("andl\t$-24577, %eax", res.text)
+        # ~0xE040 as a signed 32-bit immediate == -57409
+        self.assertIn("andl\t$-57409, %eax", res.text)
+        # must NOT set FTZ/DAZ (the old bug)
+        self.assertNotIn("orl\t$0x8040, %eax", res.text)
+
+    def test_guard_mask_arithmetic(self):
+        """Verify the mask constant really clears the right bits."""
+        import f77port.normalize as N
+        mask = int(N.MXCSR_CLEAR_MASK) & 0xFFFFFFFF
+        self.assertEqual(mask, 0xFFFF1FBF)          # ~0xE040
+        self.assertEqual(mask & 0x8000, 0)          # FTZ cleared
+        self.assertEqual(mask & 0x0040, 0)          # DAZ cleared
+        self.assertEqual(mask & 0x6000, 0)          # rounding cleared
+        self.assertEqual(mask & 0x1F80, 0x1F80)     # exception masks untouched
 
     def test_full_normalize_passes_gate(self):
         src = (FIX / "sample.x86.s").read_text()

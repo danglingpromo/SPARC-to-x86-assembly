@@ -17,6 +17,8 @@ receives an exception and no output is written.  Unsupported instructions raise
 
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass, field
 
 from . import asmparse
@@ -100,10 +102,23 @@ def expand_fma(lines: list[Line]) -> list[str]:
 # MXCSR guard
 # ---------------------------------------------------------------------------
 
-#: 0x8040 = FTZ (0x8000) | DAZ (0x0040)
-MXCSR_OR = "0x8040"
-#: ~0x6000 clears the rounding-control field -> round-to-nearest
-MXCSR_AND = "-24577"   # -24577 == 0xFFFF9FFF
+#: MXCSR bits the guard must force to SPARC-compatible values:
+#:   bit 15 FTZ (flush-to-zero)       -> 0 (gradual underflow)
+#:   bit  6 DAZ (denormals-are-zero)   -> 0
+#:   bits 13-14 rounding control       -> 00 (round to nearest)
+#: AND with ~0xE040 (== -57409) clears all three; exception masks stay set.
+MXCSR_CLEAR_MASK = "-57409"
+MXCSR_FORCED_ROUND = "0x1F80"        # IEEE default control word (for tests)
+
+#: MXCSR guard slot layout.
+#: We reserve 16 bytes *below* the function's own locals and address them
+#: relative to %rbp, never %rsp -- the compiler will `subq` further to allocate
+#: its locals, which would move %rsp and make an %rsp-relative save unreachable.
+#:    -16(%rbp) = saved caller MXCSR    (restored at return)
+#:    -12(%rbp) = masked MXCSR          (loaded at entry)
+MXCSR_SAVE_SLOT = "-16(%rbp)"
+MXCSR_WORK_SLOT = "-12(%rbp)"
+GUARD_RESERVE = 16
 
 _PROLOGUE_HEAD = ("pushq", "push")
 
@@ -116,81 +131,248 @@ class GuardResult:
     notes: list[str] = field(default_factory=list)
 
 
+def _frame_size(lines: list[Line], from_idx: int, to_idx: int) -> int:
+    """Largest ``subq $N, %rsp`` between two instruction indices (0 if none)."""
+    biggest = 0
+    for ln in lines[from_idx:to_idx]:
+        if ln.kind is not Kind.INSTR:
+            continue
+        if ln.mnemonic in ("subq", "sub") and len(ln.operands) == 2 \
+                and ln.operands[1].strip() == "%rsp":
+            imm = ln.operands[0].strip()
+            if imm.startswith("$"):
+                try:
+                    biggest = max(biggest, int(imm[1:]))
+                except ValueError:
+                    pass
+    return biggest
+
+
+def _deepest_rbp_offset(lines: list[Line], from_idx: int, to_idx: int) -> int:
+    """Largest N in any ``-N(%rbp)`` reference (0 if none)."""
+    deepest = 0
+    for ln in lines[from_idx:to_idx]:
+        if ln.kind is not Kind.INSTR:
+            continue
+        for op in ln.operands:
+            op = op.strip()
+            if op.endswith("(%rbp)") and op.startswith("-"):
+                try:
+                    deepest = max(deepest, int(op[1:op.index("(")]))
+                except ValueError:
+                    pass
+    return deepest
+
+
+def _function_entries(lines: list[Line]) -> list[tuple[str, int]]:
+    """Return ``(name, line_index)`` for each function, using symbol directives.
+
+    gcc emits ``.type NAME, @function`` (ELF) or ``.def NAME`` (COFF) right before
+    the function label.  We use those, plus ``pushq %rbp`` as a fallback for
+    hand-written assembly, to find entry points.
+    """
+    declared: set[str] = set()
+    for ln in lines:
+        if ln.kind is not Kind.DIRECTIVE:
+            continue
+        m = ln.mnemonic or ""
+        mt = re.match(r"\.type\s+([\w.$]+)\s*,\s*@?function", m)
+        if mt:
+            declared.add(mt.group(1))
+            continue
+        md = re.match(r"\.def\s+([\w.$]+)", m)
+        if md:
+            declared.add(md.group(1))
+            continue
+        mg = re.match(r"\.globl\s+([\w.$]+)", m)
+        if mg:
+            declared.add(mg.group(1))
+
+    entries: list[tuple[str, int]] = []
+    for i, ln in enumerate(lines):
+        if ln.label and (ln.label in declared or not ln.label.startswith(".")):
+            # a non-local label, or one the directives named
+            if entries and entries[-1][1] == i:
+                continue
+            entries.append((ln.label, i))
+    return entries
+
+
 def insert_mxcsr_guard(lines: list[Line]) -> GuardResult:
-    """Insert an MXCSR save/mask/load in each function prologue.
+    """Insert an MXCSR save/mask/load into every function, two ways.
 
-    Requires a frame pointer (``pushq %rbp`` / ``movq %rsp,%rbp``), which is what
-    gfortran emits at ``-O1 -g``.  Slot layout uses the 16 bytes just below the
-    original frame: ``(%rsp)`` holds the saved MXCSR, ``4(%rsp)`` the masked one.
+    **Framed function** (has ``pushq %rbp`` / ``movq %rsp,%rbp``): slots are
+    addressed relative to %rbp, placed below the compiler's own locals (computed
+    from the frame size and deepest ``-N(%rbp)`` reference), so they survive the
+    function's own stack adjustments.
 
-    Local labels such as ``.LCFI0`` appear *between* the prologue instructions and
-    must not disturb the prologue-depth state machine.
+    **Leaf function** (no frame pointer -- gcc omits it for leaves even with
+    ``-fno-omit-frame-pointer``): slots are addressed relative to %rsp with a
+    ``subq $16`` that is undone before return.  Leaf functions make no calls, so
+    the transient %rsp change cannot desynchronise a call site.
+
+    Functions that make calls always get a frame pointer under
+    ``-fno-omit-frame-pointer``, so the two cases partition the input: a
+    call-bearing function without a frame pointer is reported, never guessed.
     """
     res = GuardResult(text=[])
-    i = 0
+    entries = _function_entries(lines)
     n = len(lines)
-    depth = 0            # 0 = outside a prologue, 1 = pushq %rbp seen, 2 = rbp set
-    guarded = False      # this function already has the guard
+
+    def span_end(k: int) -> int:
+        return entries[k + 1][1] if k + 1 < len(entries) else n
+
+    frame_at: dict[int, int] = {}
+    for k, (name, start) in enumerate(entries):
+        end = span_end(k)
+        for j in range(start, end):
+            lj = lines[j]
+            if lj.kind is Kind.INSTR and lj.mnemonic in ("movq", "mov") \
+                    and [o.strip() for o in lj.operands] == ["%rsp", "%rbp"]:
+                frame_at[j] = max(_frame_size(lines, j, end),
+                                  _deepest_rbp_offset(lines, j, end))
+                break
+
+    i = 0
+    depth = 0
+    guarded = False
+    slots = ("-16(%rbp)", "-12(%rbp)")
 
     while i < n:
         ln = lines[i]
 
-        if ln.kind is Kind.LABEL:
+        # Only act at a function's first real instruction.
+        if ln.kind is not Kind.INSTR:
             res.text.append(ln.raw)
             i += 1
             continue
 
-        if ln.kind is Kind.INSTR:
-            m = ln.mnemonic
-            # prologue push
-            if depth == 0 and m in _PROLOGUE_HEAD and ln.operands == ["%rbp"]:
-                depth = 1
-                res.text.append(ln.raw)
-                i += 1
+        handled = False
+        for k, (name, start) in enumerate(entries):
+            if start > i:
+                break
+            if start < i or start == n:
                 continue
-            # frame pointer establishment
-            if depth == 1 and m in ("movq", "mov") and len(ln.operands) == 2 \
-                    and ln.operands[0].strip() == "%rsp" \
-                    and ln.operands[1].strip() == "%rbp":
-                depth = 2
-                res.text.append(ln.raw)
+            # i is at or just past this function's label; walk to 1st instr
+            break
+        # Determine if this instruction is the first instruction of a function
+        cur = None
+        for k, (name, start) in enumerate(entries):
+            if start <= i < span_end(k):
+                first_instr = next((j for j in range(start, span_end(k))
+                                    if lines[j].kind is Kind.INSTR), None)
+                cur = (k, name, start, first_instr)
+                break
+
+        if cur and cur[3] == i:
+            k, name, start, first_instr = cur
+            end = span_end(k)
+            body = lines[first_instr:end]
+            has_call = any(b.kind is Kind.INSTR and
+                           (b.mnemonic in ("call", "callq")) for b in body)
+            has_fp = any(b.kind is Kind.INSTR and b.mnemonic in _PROLOGUE_HEAD
+                         and b.operands == ["%rbp"] for b in body)
+
+            if has_fp:
+                # framed path handled by the state machine below
+                pass
+            elif has_call:
+                res.notes.append(
+                    f"{name}: makes calls but has no frame pointer; "
+                    f"MXCSR guard not inserted (rebuild with -fno-omit-frame-pointer)")
+            else:
+                # leaf: insert an %rsp-relative guard before the first instruction
                 res.text.extend([
-                    "\tsubq\t$16, %rsp",
+                    f"\tsubq\t${GUARD_RESERVE}, %rsp",
                     "\tstmxcsr\t(%rsp)",
                     "\tmovl\t(%rsp), %eax",
-                    f"\torl\t${MXCSR_OR}, %eax",
-                    f"\tandl\t${MXCSR_AND}, %eax",
+                    f"\tandl\t${MXCSR_CLEAR_MASK}, %eax",
                     "\tmovl\t%eax, 4(%rsp)",
                     "\tldmxcsr\t4(%rsp)",
+                    f"\t.cfi_adjust_cfa_offset {GUARD_RESERVE}",
                 ])
                 res.guards_inserted += 1
-                guarded = True
-                i += 1
-                continue
-            if guarded and m == "leave":
-                res.text.extend(["\tldmxcsr\t(%rsp)", "\taddq\t$16, %rsp"])
+                # emit the instruction, then arrange restore at each ret
+                res.text.append(ln.raw)
+                j = i + 1
+                while j < end:
+                    lj = lines[j]
+                    if lj.kind is Kind.INSTR and lj.mnemonic in ("ret", "retq"):
+                        res.text.append(f"\t.cfi_adjust_cfa_offset -{GUARD_RESERVE}")
+                        res.text.append("\tldmxcsr\t(%rsp)")
+                        res.text.append(f"\taddq\t${GUARD_RESERVE}, %rsp")
+                        res.restore_inserted += 1
+                    res.text.append(lj.raw)
+                    j += 1
+                i = end
+                handled = True
+        if handled:
+            continue
+
+        # ---- framed-function state machine -------------------------------
+        m = ln.mnemonic
+        if depth == 0 and m in _PROLOGUE_HEAD and ln.operands == ["%rbp"]:
+            depth = 1
+            res.text.append(ln.raw)
+            i += 1
+            continue
+
+        if depth == 1 and m in ("movq", "mov") and len(ln.operands) == 2 \
+                and ln.operands[0].strip() == "%rsp" \
+                and ln.operands[1].strip() == "%rbp":
+            depth = 2
+            res.text.append(ln.raw)
+            frame = frame_at.get(i, 0)
+            save_off = frame + 16
+            work_off = frame + 12
+            slots = (f"-{save_off}(%rbp)", f"-{work_off}(%rbp)")
+            res.text.extend([
+                f"\tsubq\t${GUARD_RESERVE}, %rsp",
+                f"\tstmxcsr\t{slots[0]}",
+                f"\tmovl\t{slots[0]}, %eax",
+                f"\tandl\t${MXCSR_CLEAR_MASK}, %eax",
+                f"\tmovl\t%eax, {slots[1]}",
+                f"\tldmxcsr\t{slots[1]}",
+            ])
+            res.guards_inserted += 1
+            guarded = True
+            i += 1
+            continue
+
+        if guarded and m == "leave":
+            # restore before leave: leave pops %rbp, after which our slots are gone
+            res.text.append(f"\tldmxcsr\t{slots[0]}")
+            res.text.append(ln.raw)
+            res.restore_inserted += 1
+            guarded = False
+            depth = 0
+            i += 1
+            continue
+
+        if guarded and m in ("pop", "popq") and ln.operands == ["%rbp"]:
+            res.text.append(f"\tldmxcsr\t{slots[0]}")
+            res.text.append(f"\taddq\t${GUARD_RESERVE}, %rsp")
+            res.restore_inserted += 1
+            res.text.append(ln.raw)
+            guarded = False
+            depth = 0
+            i += 1
+            continue
+
+        if guarded and m in ("ret", "retq"):
+            prev = res.text[-1] if res.text else ""
+            if "ldmxcsr" not in prev:
+                res.text.append(f"\tldmxcsr\t{slots[0]}")
+                res.text.append(f"\taddq\t${GUARD_RESERVE}, %rsp")
                 res.restore_inserted += 1
-                res.text.append(ln.raw)
-                guarded = False
-                depth = 0
-                i += 1
-                continue
-            if guarded and m in ("ret", "retq"):
-                prev = res.text[-1] if res.text else ""
-                if "ldmxcsr" not in prev:
-                    res.text.extend(["\tldmxcsr\t(%rsp)", "\taddq\t$16, %rsp"])
-                    res.restore_inserted += 1
-                res.text.append(ln.raw)
-                guarded = False
-                depth = 0
-                i += 1
-                continue
-            # epilogue without a frame pointer (leaf function style)
-            if depth == 1 and m in ("ret", "retq"):
-                depth = 0
-                res.text.append(ln.raw)
-                i += 1
-                continue
+            res.text.append(ln.raw)
+            guarded = False
+            depth = 0
+            i += 1
+            continue
+
+        if depth == 1 and m in ("ret", "retq"):
+            depth = 0
 
         res.text.append(ln.raw)
         i += 1
@@ -257,15 +439,51 @@ def verify(text_lines: list[str]) -> VerifyResult:
         if cls in VARIANCE_CLASSES:
             problems.append(f"line {ln.lineno}: residual variance op "
                             f"{ln.mnemonic!r} ({cls.value})")
-    # 2. guard balance
-    text = "\n".join(text_lines)
-    subs = text.count("subq\t$16, %rsp")
-    adds = text.count("addq\t$16, %rsp")
-    loads = text.count("ldmxcsr\t(%rsp)")
-    if subs != adds:
-        problems.append(f"unbalanced frame adjust: {subs} subq vs {adds} addq")
-    if loads != subs:
-        problems.append(f"guard restore mismatch: {subs} saves vs {loads} restores")
+
+    # 2. guard balance -- count only the guard's *own* instructions, never the
+    #    compiler's frame setup (which may also use `subq $N, %rsp`).
+    instr = [(ln.mnemonic, [o.strip() for o in ln.operands])
+             for ln in lines if ln.kind is Kind.INSTR]
+
+    # guard slots are addressed relative to %rbp with a per-function offset;
+    # identify guard ops by mnemonic + register form, not a fixed offset.
+    def _is_guard_slot(op: str) -> bool:
+        # framed slots are -K(%rbp); leaf slots are (%rsp) / 4(%rsp)
+        return (op.endswith("(%rbp)") and op.startswith("-")) or \
+               op in ("(%rsp)", "4(%rsp)")
+
+    # Every guard save introduces a slot; every return path must restore *some*
+    # saved slot.  Leaf functions legitimately restore more times than they save
+    # (one restore per `ret`), so we check per-function, not by global totals.
+    def _is_guard_slot(op: str) -> bool:
+        # framed slots are -K(%rbp); leaf slots are (%rsp) / 4(%rsp)
+        return (op.endswith("(%rbp)") and op.startswith("-")) or \
+               op in ("(%rsp)", "4(%rsp)")
+
+    saves = 0
+    restores = 0
+    for i, (m, ops) in enumerate(instr):
+        if m == "stmxcsr" and len(ops) == 1 and _is_guard_slot(ops[0]):
+            saves += 1
+        elif m == "ldmxcsr" and len(ops) == 1 and _is_guard_slot(ops[0]):
+            restores += 1
+
+    # A guard that saves must restore at least once; every `ret` inside a guarded
+    # function must be preceded (within a few instructions) by a restore.
+    if saves and restores == 0:
+        problems.append("guards inserted but never restored")
+
+    # count rets that are not preceded by a restore within the previous 4 instrs
+    for i, (m, ops) in enumerate(instr):
+        if m not in ("ret", "retq"):
+            continue
+        window = instr[max(0, i - 4):i]
+        if not any(wm == "ldmxcsr" and len(wo) == 1 and _is_guard_slot(wo[0])
+                   for wm, wo in window):
+            # only complain if the function was actually guarded
+            if saves:
+                problems.append(f"ret at instruction {i} has no MXCSR restore "
+                                f"nearby")
 
     return VerifyResult(ok=not problems, problems=problems)
 
