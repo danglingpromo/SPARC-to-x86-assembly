@@ -18,6 +18,54 @@ You never need a SPARC machine at run time — the tool only *reads* `foo.sparc.
 
 ---
 
+## 1a. First-time setup: `f77port init`
+
+The tool must never guess how the SPARC reference was built, so record it once:
+
+```sh
+f77port init --preset sc42            # -g -O -KPIC -DSYSV, SPARC v9
+# or answer interactively:
+f77port init                          # prompts for flags + SPARC mode, saves config
+# or be explicit:
+f77port init --sun="-g -O -DSYSV" --sparc-mode v9
+```
+
+This writes `.f77port.json` in the project root (add it to `.gitignore`). Every
+later command reads it, so you never retype the flags. The config looks like:
+
+```json
+{
+  "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV"],
+  "sparc_mode": "v9",
+  "sparc_bits": 64,
+  "compiler": "gfortran",
+  "extra_compiler_flags": []
+}
+```
+
+`sparc_mode` is authoritative for word size (`v8`/`v8plus` are 32-bit, `v9` is
+64-bit), so you do not set `sparc_bits` by hand.
+
+### Flag resolution order (first hit wins)
+
+1. explicit `--sun="..."` on the command line
+2. `$F77PORT_SUN_FLAGS` environment variable
+3. `.f77port.json` in the current directory or any parent
+4. interactive prompt (the answer is saved to `.f77port.json`)
+
+Use `--no-prompt` in scripts/CI to fail instead of prompting.
+
+### Useful commands
+
+```sh
+f77port presets        # list known Sun WorkShop build configurations
+f77port explain        # what each FP op class means and how to read a report
+f77port doctor         # verify gfortran/gcc and the audit flags work here
+f77port flags --audit-summary   # show the mapped flags and why each is present
+```
+
+---
+
 ## 2. The one command you will mostly use
 
 ```sh

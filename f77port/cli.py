@@ -2,11 +2,14 @@
 
 Subcommands
 -----------
+init      create a .f77port.json project config (interactive or from a preset)
+presets   list the known Sun WorkShop compiler presets
+doctor    check that the local toolchain can actually run a port
+explain   explain the FP-operation classes and what a ratio mismatch means
 flags     translate Sun f77 flags to gfortran flags
-compare   compare a SPARC listing against an x86-64 listing
+compare   compare a SPARC reference listing against an x86-64 listing
 normalize rewrite an x86-64 listing to reproduce SPARC rounding
-pair      compile foo.f with mapped flags, compare against foo.sparc.s,
-          normalize, and print a report (the day-to-day entry point)
+pair      compile foo.f, compare vs foo.sparc.s, normalize (the main entry point)
 """
 
 from __future__ import annotations
@@ -18,10 +21,261 @@ import subprocess
 import sys
 
 from . import __version__, flags as flags_mod, compare, normalize as norm_mod
+from . import config as config_mod
+
+PROG = "f77port"
+
+EPILOG = """\
+examples:
+  # first time in a project: record how the SPARC build was made
+  f77port init --preset sc42
+
+  # what sun flags did this compiler use? (prints gfortran equivalents)
+  f77port flags --sun="-g -O -KPIC -DSYSV"
+
+  # one file end to end: compile, compare, normalize, assemble
+  f77port pair foo.f foo.sparc.s --compile
+
+  # comparison only (no gfortran needed)
+  f77port compare foo.sparc.s foo.x86.s --strict
+
+  # rewrite an existing x86 listing for SPARC rounding behaviour
+  f77port normalize foo.x86.s -o foo.f77port.s
+
+exit codes:
+  0 success        1 tool/compile failure   2 file not found / bad strict result
+  3 unsupported instruction                4 verification gate refused
+  5 configuration error
+
+the Sun f77 flag list is resolved in this order (first hit wins):
+  --sun=... / positional  >  $F77PORT_SUN_FLAGS  >  .f77port.json  >  prompt
+"""
 
 
 def _read(path: str) -> str:
     return pathlib.Path(path).read_text(errors="replace")
+
+
+# ---------------------------------------------------------------------------
+# shared config resolution
+# ---------------------------------------------------------------------------
+
+
+def _resolve_config(args: argparse.Namespace) -> dict | None:
+    """Resolve the project config from CLI / env / file / prompt.
+
+    On success attaches ``args._config`` and returns it; on failure prints an
+    error and returns None.
+    """
+    explicit: list[str] = list(getattr(args, "sun_flags", None) or [])
+    for extra in getattr(args, "flag_string", None) or []:
+        for tok in extra.replace(",", " ").split():
+            if tok:
+                explicit.append(tok)
+    # legacy --sun-flags on `pair`
+    for extra in getattr(args, "pair_sun_flags", None) or []:
+        explicit.append(extra)
+
+    try:
+        cfg, source = config_mod.resolve(
+            explicit_flags=explicit or None,
+            preset=getattr(args, "preset", None),
+            interactive=not getattr(args, "no_prompt", False),
+            config_path=getattr(args, "config", None),
+        )
+    except config_mod.ConfigError as exc:
+        print(f"{PROG}: configuration error: {exc}", file=sys.stderr)
+        print(f"hint: run '{PROG} init' or '{PROG} --help'", file=sys.stderr)
+        return None
+
+    if getattr(args, "verbose", False):
+        print(f"{PROG}: sun flags from {source}: "
+              f"{' '.join(cfg['sun_flags'])}", file=sys.stderr)
+    args._config = cfg  # type: ignore[attr-defined]
+    args._config_source = source  # type: ignore[attr-defined]
+    return cfg
+
+
+# ---------------------------------------------------------------------------
+# init
+# ---------------------------------------------------------------------------
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    target = pathlib.Path(args.file or config_mod.CONFIG_NAME)
+    if target.exists() and not args.force:
+        print(f"{PROG}: {target} already exists (use --force to overwrite)",
+              file=sys.stderr)
+        return 5
+
+    if args.preset:
+        if args.preset not in config_mod.PRESETS:
+            print(f"{PROG}: unknown preset {args.preset!r}; known: "
+                  f"{', '.join(config_mod.PRESETS)}", file=sys.stderr)
+            return 5
+        cfg = dict(config_mod.MINIMAL_CONFIG)
+        cfg["sun_flags"] = list(config_mod.PRESETS[args.preset]["sun_flags"])
+    elif args.sun:
+        cfg = dict(config_mod.MINIMAL_CONFIG)
+        cfg["sun_flags"] = [t for t in args.sun.replace(",", " ").split() if t]
+    elif sys.stdin.isatty():
+        cfg, _ = config_mod._interactive_prompt(config_mod.MINIMAL_CONFIG["sun_flags"])
+    else:
+        print(f"{PROG}: nothing to do; pass --preset or --sun, or run on a terminal",
+              file=sys.stderr)
+        return 5
+
+    if args.sparc_mode:
+        cfg["sparc_mode"] = args.sparc_mode
+        cfg["sparc_bits"] = 64 if args.sparc_mode == "v9" else 32
+    if args.compiler:
+        cfg["compiler"] = args.compiler
+
+    try:
+        cfg = config_mod.validate(cfg)
+    except config_mod.ConfigError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 5
+
+    config_mod.save_config(target, cfg)
+    print(f"wrote {target}")
+    print(f"  sun_flags   : {' '.join(cfg['sun_flags'])}")
+    print(f"  sparc_mode  : {cfg['sparc_mode']} ({cfg['sparc_bits']}-bit)")
+    print(f"  compiler    : {cfg['compiler']}")
+    gf = flags_mod.translate(cfg["sun_flags"])
+    print(f"  -> gfortran : {' '.join(gf.gfortran_flags)}")
+    if gf.warnings:
+        print("  warnings:")
+        for w in gf.warnings:
+            print(f"    ! {w}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# presets / explain / doctor
+# ---------------------------------------------------------------------------
+
+
+def cmd_presets(_args: argparse.Namespace) -> int:
+    print("known Sun WorkShop f77 presets:\n")
+    for name, p in config_mod.PRESETS.items():
+        print(f"  {name:<12} {' '.join(p['sun_flags'])}")
+        print(f"  {'':<12} {p['note']}")
+        gf = flags_mod.translate(p["sun_flags"])
+        print(f"  {'':<12} -> {' '.join(gf.gfortran_flags)}\n")
+    print("use with:  f77port init --preset <name>")
+    return 0
+
+
+def cmd_explain(_args: argparse.Namespace) -> int:
+    from .opclass import OpClass, FP_CLASSES, VARIANCE_CLASSES
+
+    print("""
+FP operation classes
+====================
+The tool counts *semantic* floating-point operations, not raw instructions, so a
+SPARC listing and an x86-64 listing are comparable.  Unrolling does not change
+the ratios; it only changes absolute counts (reported as the unroll factor).
+
+classes that must MATCH (rounding fingerprint):
+""")
+    for c in sorted(FP_CLASSES, key=lambda x: x.value):
+        print(f"  {c.value:<9} {_CLASS_DOC.get(c.value, '')}")
+
+    print("\nclasses that must be ABSENT on a faithful x86 build (variance sources):")
+    for c in sorted(VARIANCE_CLASSES, key=lambda x: x.value):
+        print(f"  {c.value:<9} {_CLASS_DOC.get(c.value, '')}")
+
+    print("""
+reading the ratio check
+=======================
+  OK                       both compilers perform the same FP operations.
+                           Remaining deltas are rounding / libm only.
+  classes only on SPARC    the x86 build computes LESS math  -> look for an
+                           #ifdef branch, a removed loop, or an optimized-away
+                           expression in the source.
+  classes only on x86      the x86 build computes MORE math  -> vectorised
+                           reduction, inlined helper, or duplicated expression.
+  a class share differs    a different expression is being evaluated.
+
+reading the leak check
+======================
+  fma present      -> rebuild with -ffp-contract=off (audit set already does)
+  x87 present      -> rebuild with -mfpmath=sse; audit long double / REAL*16
+  packed present   -> rebuild with -fno-tree-vectorize; check -xvector was unused
+  transc_inline    -> inline x87 transcendental; do not use -mfpmath=387
+
+the numerics contract
+=====================
+  + - * / SQRT and conversions : bit-identical
+  EXP/LOG/SIN/COS/POW (**)     : a few ulp (libm kernel difference) -> tolerance
+  see docs/FLOATING_POINT.md for the full rationale.
+""")
+    return 0
+
+
+_CLASS_DOC = {
+    "fmul": "multiply",
+    "fadd": "add",
+    "fsub": "subtract",
+    "fdiv": "divide",
+    "fsqrt": "square root (correctly rounded on both ISAs)",
+    "fcom": "compare / min / max",
+    "fcvt": "int<->float conversion",
+    "fneg": "negate (bit exact)",
+    "fabs": "absolute value (bit exact)",
+    "fma": "fused multiply-add: ONE rounding instead of two -> variance source",
+    "x87": "80-bit extended intermediate -> variance source",
+    "packed": "packed/vector FP (VIS or SSE pd/ps) -> variance source",
+    "transc_inline": "inline x87 transcendental -> variance source",
+}
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    ok = True
+    print(f"{PROG} {__version__}")
+    print(f"  python      : {sys.version.split()[0]} ({sys.executable})")
+
+    for tool, required in (("gfortran", True), ("gcc", True), ("ar", False), ("nm", False)):
+        path = shutil.which(tool)
+        if path:
+            print(f"  {tool:<11} : {path}")
+        else:
+            mark = "MISSING" if required else "missing (optional)"
+            print(f"  {tool:<11} : {mark}")
+            if required:
+                ok = False
+
+    gf = shutil.which("gfortran")
+    if gf:
+        out = subprocess.run([gf, "--version"], capture_output=True, text=True).stdout
+        print(f"  gfortran ver: {out.splitlines()[0] if out else '?'}")
+        # check that the audit flags are actually accepted
+        probe = subprocess.run(
+            [gf, "-O1", "-ffp-contract=off", "-mfpmath=sse", "-march=x86-64",
+             "-std=legacy", "-x", "f77", "-c", "-o", "/dev/null", "-"],
+            input="      program t\n      end\n", capture_output=True, text=True)
+        print(f"  audit flags : {'accepted' if probe.returncode == 0 else 'REJECTED'}")
+        if probe.returncode != 0:
+            print("    " + probe.stderr.strip().splitlines()[0], file=sys.stderr)
+            ok = False
+
+    cfgpath = config_mod.find_config(".")
+    if cfgpath:
+        print(f"  config      : {cfgpath}")
+        try:
+            cfg = config_mod.validate(config_mod.load_config(cfgpath))
+            print(f"    sun_flags : {' '.join(cfg['sun_flags'])}")
+            print(f"    sparc     : {cfg['sparc_mode']} ({cfg['sparc_bits']}-bit)")
+        except config_mod.ConfigError as exc:
+            print(f"    INVALID: {exc}", file=sys.stderr)
+            ok = False
+    else:
+        print(f"  config      : none found (run '{PROG} init')")
+
+    print()
+    print("doctor: " + ("OK, ready to port" if ok else "problems found (see above)"))
+    return 0 if ok else 1
 
 
 # ---------------------------------------------------------------------------
@@ -30,16 +284,17 @@ def _read(path: str) -> str:
 
 
 def cmd_flags(args: argparse.Namespace) -> int:
-    sun = list(args.sun_flags or [])
-    # Users commonly pass "-g -O -KPIC -DSYSV" without a "--" separator; argparse
-    # chokes on unknown "-" tokens, so also accept a single comma/space string.
-    for extra in getattr(args, "flag_string", []) or []:
-        for tok in extra.replace(",", " ").split():
-            if tok:
-                sun.append(tok)
-    tr = flags_mod.translate(sun, audit=not args.fast)
-    print("gfortran flags:")
-    print("  " + tr.render())
+    cfg = _resolve_config(args)
+    if cfg is None:
+        return 5
+    tr = flags_mod.translate(cfg["sun_flags"], audit=not args.fast)
+    print(f"sun f77 flags   : {' '.join(cfg['sun_flags'])}")
+    print(f"gfortran flags  : {tr.render()}")
+    print(f"sparc target    : {cfg['sparc_mode']} ({cfg['sparc_bits']}-bit)")
+    if args.audit_summary:
+        print("\naudit set rationale:")
+        for line in _AUDIT_RATIONALE:
+            print(f"  {line}")
     if tr.warnings:
         print("\nwarnings:")
         for w in tr.warnings:
@@ -52,16 +307,60 @@ def cmd_flags(args: argparse.Namespace) -> int:
     return 0
 
 
+_AUDIT_RATIONALE = [
+    "-O1                     matches the SPARC -O optimisation level without",
+    "                        enabling vectorisation",
+    "-ffp-contract=off       SPARC has no FMA; prevent fused a*b+c rounding",
+    "-fno-fast-math          keep strict IEEE (SPARC reference was strict)",
+    "-fno-tree-vectorize     no packed/reordered reductions",
+    "-mfpmath=sse            no 80-bit x87 intermediates",
+    "-march=x86-64           disable FMA/AVX so builds are reproducible",
+    "-std=legacy             accept F77 extensions Sun f77 allowed",
+    "-fno-automatic          Sun f77 locals were static; match that",
+    "-finit-local-zero       Sun f77 BSS was zero-filled; match that",
+    "-ffixed-line-length-none  Sun allowed long source lines",
+    "-frecord-marker=4       unformatted I/O matches Sun's 4-byte markers",
+]
+
+
 # ---------------------------------------------------------------------------
 # compare
 # ---------------------------------------------------------------------------
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
+    for p in (args.sparc, args.x86):
+        if not pathlib.Path(p).is_file():
+            print(f"{PROG}: file not found: {p}", file=sys.stderr)
+            return 2
     rep = compare.build_report(_read(args.sparc), _read(args.x86))
     print(rep.render())
     ok = rep.ratios.ok and rep.leaks.clean
-    return 0 if ok or not args.strict else 2
+    if args.json:
+        import json
+        print(json.dumps(_report_dict(rep), indent=2))
+    if ok:
+        return 0
+    return 0 if not args.strict else 2
+
+
+def _report_dict(rep) -> dict:
+    return {
+        "sparc_fp_total": rep.sparc_hist.total_fp,
+        "x86_fp_total": rep.x86_hist.total_fp,
+        "unroll_factor": round(rep.ratios.unroll_factor, 4),
+        "classes": {
+            k: {"sparc": rep.ratios.sparc.get(k, 0), "x86": rep.ratios.x86.get(k, 0)}
+            for k in sorted(set(rep.ratios.sparc) | set(rep.ratios.x86))
+        },
+        "ratio_ok": rep.ratios.ok,
+        "worst_deviation": round(rep.ratios.worst_deviation, 4),
+        "only_in_sparc": rep.ratios.only_in_sparc,
+        "only_in_x86": rep.ratios.only_in_x86,
+        "leaks": rep.leaks.leaks,
+        "leaks_clean": rep.leaks.clean,
+        "loop_ratio_ok": (rep.loop_ratios.ok if rep.loop_ratios else None),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -70,35 +369,40 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 
 def cmd_normalize(args: argparse.Namespace) -> int:
-    src = _read(args.input)
+    if not pathlib.Path(args.input).is_file():
+        print(f"{PROG}: file not found: {args.input}", file=sys.stderr)
+        return 2
     res = norm_mod.normalize(
-        src,
+        _read(args.input),
         expand_fmas=not args.no_fma,
         add_guard=not args.no_guard,
         shim_calls=args.shims,
         check=not args.no_verify,
     )
     if res.unsupported:
-        print(f"UNSUPPORTED: {res.unsupported}", file=sys.stderr)
+        print(f"{PROG}: UNSUPPORTED: {res.unsupported}", file=sys.stderr)
+        print("  this construct cannot be rewritten without guessing; "
+              "compile with the audit flag set instead", file=sys.stderr)
         return 3
     if res.verify is not None and not res.verify.ok:
-        print("verification failed; output NOT written:", file=sys.stderr)
+        print(f"{PROG}: verification gate failed; output NOT written:", file=sys.stderr)
         for p in res.verify.problems:
             print(f"  - {p}", file=sys.stderr)
         return 4
 
-    out = args.output or args.input.replace(".s", ".f77port.s")
-    pathlib.Path(out).write_text(res.text)
+    out = pathlib.Path(args.output or
+                       (str(args.input).replace(".s", "") + ".f77port.s"))
+    out.write_text(res.text)
     print(f"wrote {out}")
     if res.guard:
-        print(f"  MXCSR guards: {res.guard.guards_inserted} "
+        print(f"  MXCSR guards : {res.guard.guards_inserted} "
               f"(restores {res.guard.restore_inserted})")
         for nline in res.guard.notes:
-            print(f"  note: {nline}")
+            print(f"  note         : {nline}")
     if res.shims:
-        print(f"  shim calls rewritten: {res.shims.rewritten}")
+        print(f"  shim rewrites: {res.shims.rewritten}")
     if args.verify_partial:
-        print("  verification: PASS")
+        print("  verification : PASS")
     return 0
 
 
@@ -109,32 +413,39 @@ def cmd_normalize(args: argparse.Namespace) -> int:
 
 def cmd_pair(args: argparse.Namespace) -> int:
     src_path = pathlib.Path(args.source)
-    if not src_path.exists():
-        print(f"source not found: {src_path}", file=sys.stderr)
+    if not src_path.is_file():
+        print(f"{PROG}: source not found: {src_path}", file=sys.stderr)
         return 2
     sparc_asm = pathlib.Path(args.sparc_asm)
-    if not sparc_asm.exists():
-        print(f"SPARC assembly not found: {sparc_asm}", file=sys.stderr)
-        return 2
-    compiler = shutil.which(args.compiler)
-    if compiler is None:
-        print(f"compiler not found: {args.compiler}", file=sys.stderr)
+    if not sparc_asm.is_file():
+        print(f"{PROG}: SPARC assembly not found: {sparc_asm}", file=sys.stderr)
         return 2
 
-    tr = flags_mod.translate(args.sun_flags, audit=not args.fast)
+    cfg = _resolve_config(args)
+    if cfg is None:
+        return 5
+
+    compiler_name = args.compiler or cfg.get("compiler", "gfortran")
+    compiler = shutil.which(compiler_name)
+    if compiler is None:
+        print(f"{PROG}: compiler not found: {compiler_name}", file=sys.stderr)
+        return 1
+
+    tr = flags_mod.translate(cfg["sun_flags"], audit=not args.fast)
     if tr.warnings and args.verbose:
         for w in tr.warnings:
             print(f"! {w}", file=sys.stderr)
 
+    extra = list(cfg.get("extra_compiler_flags") or [])
+    extra.extend(args.extra or [])
+
     out_asm = pathlib.Path(args.out_asm or (src_path.stem + ".x86.s"))
-    cmd = [compiler, *tr.gfortran_flags, "-S", str(src_path), "-o", str(out_asm)]
-    if args.extra:
-        cmd[1:1] = args.extra
+    cmd = [compiler, *extra, *tr.gfortran_flags, "-S", str(src_path), "-o", str(out_asm)]
     print("compiling:", " ".join(cmd))
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         print(proc.stderr, file=sys.stderr)
-        print("compile failed", file=sys.stderr)
+        print(f"{PROG}: compile failed", file=sys.stderr)
         return 1
     if proc.stderr.strip() and args.verbose:
         print(proc.stderr, file=sys.stderr)
@@ -142,19 +453,21 @@ def cmd_pair(args: argparse.Namespace) -> int:
     rep = compare.build_report(sparc_asm.read_text(), out_asm.read_text())
     print(rep.render())
 
-    x86_text = out_asm.read_text()
-    res = norm_mod.normalize(x86_text, expand_fmas=not args.no_fma,
+    res = norm_mod.normalize(out_asm.read_text(),
+                             expand_fmas=not args.no_fma,
                              add_guard=not args.no_guard,
                              shim_calls=args.shims,
                              check=not args.no_verify)
     if res.unsupported:
-        print(f"\nNORMALIZE UNSUPPORTED: {res.unsupported}", file=sys.stderr)
+        print(f"\n{PROG}: NORMALIZE UNSUPPORTED: {res.unsupported}", file=sys.stderr)
         return 3
     if res.verify is not None and not res.verify.ok:
-        print("\nverification failed; normalized output NOT written:", file=sys.stderr)
+        print(f"\n{PROG}: verification failed; normalized output NOT written:",
+              file=sys.stderr)
         for p in res.verify.problems:
             print(f"  - {p}", file=sys.stderr)
         return 4
+
     norm_out = pathlib.Path(args.out_normalized or (src_path.stem + ".f77port.s"))
     norm_out.write_text(res.text)
     print(f"\nnormalized assembly written to {norm_out}")
@@ -163,15 +476,19 @@ def cmd_pair(args: argparse.Namespace) -> int:
         obj = norm_out.with_suffix(".o")
         cc = shutil.which("gcc")
         if cc is None:
-            print("gcc not found; cannot compile normalized output", file=sys.stderr)
-            return 2
+            print(f"{PROG}: gcc not found; cannot assemble normalized output",
+                  file=sys.stderr)
+            return 1
         cproc = subprocess.run([cc, "-c", "-g", str(norm_out), "-o", str(obj)],
                                capture_output=True, text=True)
         if cproc.returncode != 0:
             print(cproc.stderr, file=sys.stderr)
-            print("assembling normalized output failed", file=sys.stderr)
+            print(f"{PROG}: assembling normalized output failed", file=sys.stderr)
             return 1
         print(f"object written to {obj}")
+
+    print("\nnext: splice the object into your Makefile in place of the "
+          "compiler-generated one (docs/ASM_WORKFLOW.md section 5)")
     return 0
 
 
@@ -180,65 +497,175 @@ def cmd_pair(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+class _Formatter(argparse.RawDescriptionHelpFormatter):
+    pass
+
+
+def _add_sun_source_opts(sp: argparse.ArgumentParser, *, long_form: bool) -> None:
+    """Options controlling how the Sun f77 flags are obtained."""
+    sp.add_argument("--sun", dest="flag_string", action="append", metavar="FLAGS",
+                    help='Sun f77 flags as one quoted string, '
+                         'e.g. --sun="-g -O -KPIC -DSYSV"')
+    sp.add_argument("--preset", metavar="NAME",
+                    help=f"use a known preset ({', '.join(config_mod.PRESETS)})")
+    sp.add_argument("--config", metavar="FILE",
+                    help=f"read settings from FILE instead of auto-finding "
+                         f"{config_mod.CONFIG_NAME}")
+    sp.add_argument("--no-prompt", action="store_true",
+                    help="never prompt interactively; fail instead")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="f77port",
-        description="Offline Sun f77/SPARC -> x86-64 gfortran porting helper.")
-    p.add_argument("--version", action="version", version=f"f77port {__version__}")
-    sub = p.add_subparsers(dest="cmd", required=True)
+        prog=PROG,
+        formatter_class=_Formatter,
+        description="Offline Sun f77 / SPARC -> x86-64 gfortran porting helper.\n"
+                    "Finds and fixes Fortran files whose FP results drift in the port.",
+        epilog=EPILOG)
+    p.add_argument("--version", action="version", version=f"{PROG} {__version__}")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="explain where settings came from")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
-    fp = sub.add_parser("flags", help="translate Sun f77 flags to gfortran flags")
-    fp.add_argument("sun_flags", nargs="*", help="Sun f77 flags (use -- before them)")
-    fp.add_argument("--sun", dest="flag_string", action="append",
-                    help='Sun flags as one quoted string, e.g. --sun="-g -O -KPIC -DSYSV" '
-                         '(easiest way to avoid argparse eating the leading dashes)')
-    fp.add_argument("--fast", action="store_true",
-                    help="emit a performance mapping instead of the audit set")
-    fp.set_defaults(func=cmd_flags)
+    # -- init -------------------------------------------------------------
+    sp = sub.add_parser(
+        "init", help="create a .f77port.json project config",
+        description="Record how the SPARC reference was built. Everything the tool "
+                    "must not guess lives in .f77port.json.",
+        formatter_class=_Formatter)
+    sp.add_argument("--preset", metavar="NAME",
+                    help=f"start from a known preset ({', '.join(config_mod.PRESETS)})")
+    sp.add_argument("--sun", metavar="FLAGS",
+                    help='Sun f77 flags, e.g. --sun="-g -O -KPIC -DSYSV"')
+    sp.add_argument("--sparc-mode", choices=config_mod.SPARC_MODES,
+                    help="SPARC target mode (v8=32-bit, v9=64-bit)")
+    sp.add_argument("--compiler", help="Fortran compiler to use (default gfortran)")
+    sp.add_argument("--file", help=f"write to this path (default {config_mod.CONFIG_NAME})")
+    sp.add_argument("--force", action="store_true", help="overwrite an existing file")
+    sp.set_defaults(func=cmd_init)
 
-    cp = sub.add_parser("compare", help="compare SPARC vs x86 assembly")
-    cp.add_argument("sparc", help="SPARC assembly file")
-    cp.add_argument("x86", help="x86-64 assembly file")
-    cp.add_argument("--strict", action="store_true",
-                    help="exit non-zero if ratios or leaks fail")
-    cp.set_defaults(func=cmd_compare)
+    # -- presets ----------------------------------------------------------
+    sp = sub.add_parser(
+        "presets", help="list known Sun WorkShop compiler presets",
+        description="Known Sun WorkShop / Forte f77 build configurations and the "
+                    "gfortran flags they translate to.",
+        formatter_class=_Formatter)
+    sp.set_defaults(func=cmd_presets)
 
-    np = sub.add_parser("normalize", help="rewrite x86 assembly for SPARC behaviour")
-    np.add_argument("input", help="x86-64 assembly file")
-    np.add_argument("-o", "--output", help="output file (default *.f77port.s)")
-    np.add_argument("--no-fma", action="store_true", help="do not expand FMAs")
-    np.add_argument("--no-guard", action="store_true", help="do not insert MXCSR guard")
-    np.add_argument("--no-verify", action="store_true", help="skip the verify gate")
-    np.add_argument("--verify-partial", action="store_true",
-                    help="print a confirmation line on pass")
-    np.add_argument("--shims", action="store_true",
-                    help="redirect transcendentals to __f77port_* shims")
-    np.set_defaults(func=cmd_normalize)
+    # -- explain ----------------------------------------------------------
+    sp = sub.add_parser(
+        "explain", help="explain operation classes and how to read a report",
+        description="Reference for the FP operation classes and how to interpret "
+                    "the ratio and leak checks.",
+        formatter_class=_Formatter)
+    sp.set_defaults(func=cmd_explain)
 
-    pp = sub.add_parser("pair", help="compile source, compare vs SPARC, normalize")
-    pp.add_argument("source", help="Fortran source file (foo.f)")
-    pp.add_argument("sparc_asm", help="reference SPARC assembly (foo.sparc.s)")
-    pp.add_argument("--sun-flags", nargs="*", default=["-g", "-O", "-KPIC", "-DSYSV"])
-    pp.add_argument("--fast", action="store_true")
-    pp.add_argument("--compiler", default="gfortran")
-    pp.add_argument("--out-asm", help="path for the compiled x86 assembly")
-    pp.add_argument("--out-normalized", help="path for the normalized assembly")
-    pp.add_argument("--extra", nargs="*", help="extra compiler flags")
-    pp.add_argument("--no-fma", action="store_true")
-    pp.add_argument("--no-guard", action="store_true")
-    pp.add_argument("--no-verify", action="store_true")
-    pp.add_argument("--shims", action="store_true")
-    pp.add_argument("--compile", action="store_true",
+    # -- doctor -----------------------------------------------------------
+    sp = sub.add_parser(
+        "doctor", help="check the local toolchain is ready",
+        description="Verify gfortran/gcc exist, accept the audit flags, and that "
+                    "the project config is valid.",
+        formatter_class=_Formatter)
+    sp.set_defaults(func=cmd_doctor)
+
+    # -- flags ------------------------------------------------------------
+    sp = sub.add_parser(
+        "flags", help="translate Sun f77 flags to gfortran flags",
+        description="Show the closest gfortran flag set for a Sun f77 flag list.",
+        formatter_class=_Formatter)
+    sp.add_argument("sun_flags", nargs="*", metavar="FLAG",
+                    help="Sun f77 flags (put -- before them: flags -- -g -O)")
+    _add_sun_source_opts(sp, long_form=True)
+    sp.add_argument("--fast", action="store_true",
+                    help="emit a performance mapping (-O2 -march=native) instead "
+                         "of the audit set")
+    sp.add_argument("--audit-summary", action="store_true",
+                    help="print why each audit flag is present")
+    sp.set_defaults(func=cmd_flags)
+
+    # -- compare ----------------------------------------------------------
+    sp = sub.add_parser(
+        "compare", help="compare SPARC vs x86 assembly",
+        description="Static analysis: op-class histograms, variance-leak check, "
+                    "dominant loop body, and an unroll-invariant ratio check.",
+        formatter_class=_Formatter)
+    sp.add_argument("sparc", metavar="SPARC.S", help="SPARC reference assembly")
+    sp.add_argument("x86", metavar="X86.S", help="x86-64 assembly to check")
+    sp.add_argument("--strict", action="store_true",
+                    help="exit 2 if ratios or leaks fail (for CI/Makefile use)")
+    sp.add_argument("--json", action="store_true", help="also print a JSON summary")
+    sp.set_defaults(func=cmd_compare)
+
+    # -- normalize --------------------------------------------------------
+    sp = sub.add_parser(
+        "normalize", help="rewrite x86 assembly for SPARC rounding",
+        description="Split FMA into mul+add, insert an MXCSR guard, optionally "
+                    "redirect transcendentals. Refuses to write on any residual "
+                    "variance op.",
+        formatter_class=_Formatter)
+    sp.add_argument("input", metavar="X86.S", help="x86-64 assembly to rewrite")
+    sp.add_argument("-o", "--output", metavar="OUT.S",
+                    help="output path (default <input>.f77port.s)")
+    sp.add_argument("--no-fma", action="store_true", help="do not split FMAs")
+    sp.add_argument("--no-guard", action="store_true", help="do not insert MXCSR guard")
+    sp.add_argument("--no-verify", action="store_true", help="skip the verify gate")
+    sp.add_argument("--shims", action="store_true",
+                    help="redirect exp/log/sin/... to __f77port_* shims")
+    sp.add_argument("--verify-partial", action="store_true",
+                    help="print a PASS line on success")
+    sp.set_defaults(func=cmd_normalize)
+
+    # -- pair -------------------------------------------------------------
+    sp = sub.add_parser(
+        "pair", help="compile a source file, compare vs SPARC, normalize",
+        description="The main entry point. Compiles foo.f with the mapped flags, "
+                    "compares the result against foo.sparc.s, then rewrites the "
+                    "x86 assembly so it reproduces SPARC rounding.",
+        formatter_class=_Formatter)
+    sp.add_argument("source", metavar="SOURCE", help="Fortran source (foo.f)")
+    sp.add_argument("sparc_asm", metavar="SPARC.S",
+                    help="reference SPARC assembly (foo.sparc.s)")
+    _add_sun_source_opts(sp, long_form=False)
+    sp.add_argument("--sun-flags", dest="pair_sun_flags", nargs="*", metavar="FLAG",
+                    help="Sun f77 flags (legacy form; prefer --sun)")
+    sp.add_argument("--compiler", help="Fortran compiler (default from config/gfortran)")
+    sp.add_argument("--extra", nargs="*", metavar="FLAG",
+                    help="extra compiler flags inserted before -S")
+    sp.add_argument("--fast", action="store_true",
+                    help="use the performance flag mapping (after validation)")
+    sp.add_argument("--out-asm", metavar="FILE", help="path for the compiled x86 asm")
+    sp.add_argument("--out-normalized", metavar="FILE",
+                    help="path for the normalized asm")
+    sp.add_argument("--no-fma", action="store_true")
+    sp.add_argument("--no-guard", action="store_true")
+    sp.add_argument("--no-verify", action="store_true")
+    sp.add_argument("--shims", action="store_true")
+    sp.add_argument("--compile", action="store_true",
                     help="also assemble the normalized output with gcc")
-    pp.add_argument("-v", "--verbose", action="store_true")
-    pp.set_defaults(func=cmd_pair)
+    sp.set_defaults(func=cmd_pair)
+
+    # make -v/--verbose work after the subcommand too
+    for name, sub_parser in sub.choices.items():
+        if sub_parser is None:
+            continue
+        if not any(a.dest == "verbose" for a in sub_parser._actions):
+            sub_parser.add_argument("-v", "--verbose", action="store_true",
+                                    help="explain where settings came from")
+
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return args.func(args)
+    # propagate the global -v to subcommands that look at args.verbose
+    if not hasattr(args, "verbose"):
+        args.verbose = False
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        print(f"\n{PROG}: interrupted", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":  # pragma: no cover

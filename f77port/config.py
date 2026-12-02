@@ -1,0 +1,243 @@
+"""Project configuration for f77port: remember the Sun f77 flags once.
+
+The Sun WorkShop flag list cannot be guessed, so f77port resolves it in this
+order (first hit wins):
+
+1. explicit command line (``--sun=...`` / positional flags)
+2. ``$F77PORT_SUN_FLAGS`` environment variable
+3. ``.f77port.json`` in the current directory or any parent
+4. interactive prompt (and the answer is saved to ``.f77port.json``)
+
+The config file records everything the tool must not guess:
+
+    {
+      "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV"],
+      "sparc_mode": "v9",            # v8 | v8plus | v9
+      "sparc_bits": 64,              # 32 | 64
+      "compiler": "gfortran",
+      "extra_compiler_flags": []
+    }
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import sys
+
+CONFIG_NAME = ".f77port.json"
+ENV_VAR = "F77PORT_SUN_FLAGS"
+
+#: Known Sun WorkShop / Forte compiler presets.
+PRESETS = {
+    "sc42": {
+        "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV"],
+        "note": "Sun WorkShop f77 SC4.2, default production build",
+    },
+    "sc42-nopic": {
+        "sun_flags": ["-g", "-O", "-DSYSV"],
+        "note": "same but without position-independent code (static build)",
+    },
+    "sc42-debug": {
+        "sun_flags": ["-g", "-O0", "-DSYSV"],
+        "note": "unoptimised debug build",
+    },
+}
+
+SPARC_MODES = ("v8", "v8plus", "v9")
+MINIMAL_CONFIG = {
+    "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV"],
+    "sparc_mode": "v9",
+    "sparc_bits": 64,
+    "compiler": "gfortran",
+    "extra_compiler_flags": [],
+}
+
+
+class ConfigError(RuntimeError):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Locating / reading / writing
+# ---------------------------------------------------------------------------
+
+
+def find_config(start: pathlib.Path | str = ".") -> pathlib.Path | None:
+    """Walk upwards from *start* looking for a ``.f77port.json``."""
+    cur = pathlib.Path(start).resolve()
+    for candidate in [cur, *cur.parents]:
+        p = candidate / CONFIG_NAME
+        if p.is_file():
+            return p
+    return None
+
+
+def load_config(path: pathlib.Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: top level must be an object")
+    return data
+
+
+def save_config(path: pathlib.Path, data: dict) -> None:
+    path.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def validate(data: dict) -> dict:
+    """Normalise + validate a config dict; raise ConfigError on bad values."""
+    out = dict(MINIMAL_CONFIG)
+    out.update(data)
+
+    flags = out.get("sun_flags")
+    if not isinstance(flags, list) or not all(isinstance(f, str) for f in flags):
+        raise ConfigError("sun_flags must be a list of strings")
+    out["sun_flags"] = flags
+
+    mode = out.get("sparc_mode")
+    if mode not in SPARC_MODES:
+        raise ConfigError(
+            f"sparc_mode must be one of {', '.join(SPARC_MODES)} (got {mode!r})")
+
+    # sparc_mode is authoritative for word size; v8 and v8plus are both 32-bit
+    # (v8plus = 32-bit user code on a 64-bit kernel, so pointers are 32-bit).
+    # Only reject an *explicit* contradictory sparc_bits; a default is overridden.
+    implied_bits = 64 if mode == "v9" else 32
+    if "sparc_bits" in data and data["sparc_bits"] != implied_bits:
+        raise ConfigError(
+            f"sparc_mode {mode!r} implies {implied_bits}-bit, "
+            f"but sparc_bits is {data['sparc_bits']}")
+    out["sparc_bits"] = implied_bits
+
+    if not isinstance(out.get("compiler"), str):
+        raise ConfigError("compiler must be a string")
+    extra = out.get("extra_compiler_flags", [])
+    if not isinstance(extra, list):
+        raise ConfigError("extra_compiler_flags must be a list")
+    out["extra_compiler_flags"] = [str(x) for x in extra]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Resolution
+# ---------------------------------------------------------------------------
+
+
+def _split_flags(text: str) -> list[str]:
+    return [t for t in text.replace(",", " ").split() if t]
+
+
+def _interactive_prompt(default_flags: list[str]) -> tuple[dict, list[str]]:
+    """Ask the user for the Sun flags and the SPARC target. Returns (cfg, flags)."""
+    print("", file=sys.stderr)
+    print("=" * 72, file=sys.stderr)
+    print("f77port needs to know how the SPARC reference was built.", file=sys.stderr)
+    print("These are the flags passed to the Sun WorkShop f77 compiler that", file=sys.stderr)
+    print("produced the .sparc.s file. They cannot be inferred from the text.", file=sys.stderr)
+    print("=" * 72, file=sys.stderr)
+    print("", file=sys.stderr)
+    print("known presets:", file=sys.stderr)
+    for name, preset in PRESETS.items():
+        print(f"  {name:<10} {' '.join(preset['sun_flags'])}"
+              f"   ({preset['note']})", file=sys.stderr)
+    print("", file=sys.stderr)
+
+    default = " ".join(default_flags)
+    while True:
+        raw = input(f"Sun f77 flags [{default}]: ").strip()
+        if not raw:
+            flags = list(default_flags)
+            break
+        if raw in PRESETS:
+            flags = list(PRESETS[raw]["sun_flags"])
+            print(f"  -> using preset {raw}: {' '.join(flags)}", file=sys.stderr)
+            break
+        flags = _split_flags(raw)
+        if flags:
+            break
+        print("  please enter at least one flag, or a preset name", file=sys.stderr)
+
+    while True:
+        raw = input("SPARC target mode [v9] (v8 / v8plus / v9): ").strip() or "v9"
+        if raw in SPARC_MODES:
+            mode = raw
+            break
+        print(f"  must be one of {', '.join(SPARC_MODES)}", file=sys.stderr)
+    bits = 64 if mode == "v9" else 32
+
+    cfg = {
+        "sun_flags": flags,
+        "sparc_mode": mode,
+        "sparc_bits": bits,
+        "compiler": "gfortran",
+        "extra_compiler_flags": [],
+    }
+    return cfg, flags
+
+
+def resolve(explicit_flags: list[str] | None = None,
+            cwd: pathlib.Path | str = ".",
+            preset: str | None = None,
+            interactive: bool | None = None,
+            save: bool = True,
+            config_path: pathlib.Path | str | None = None) -> tuple[dict, str]:
+    """Resolve the project config. Returns ``(validated_config, source)``.
+
+    ``source`` is a short human-readable description of where the flags came from.
+    """
+    if interactive is None:
+        interactive = sys.stdin.isatty()
+
+    # 0. explicit config file
+    if config_path:
+        p = pathlib.Path(config_path)
+        if not p.is_file():
+            raise ConfigError(f"config file not found: {p}")
+        return validate(load_config(p)), str(p)
+
+    # 1. explicit flags on the command line
+    if preset:
+        if preset not in PRESETS:
+            raise ConfigError(
+                f"unknown preset {preset!r}; known: {', '.join(PRESETS)}")
+        cfg = dict(MINIMAL_CONFIG)
+        cfg["sun_flags"] = list(PRESETS[preset]["sun_flags"])
+        return validate(cfg), f"preset {preset}"
+
+    if explicit_flags:
+        cfg = dict(MINIMAL_CONFIG)
+        cfg["sun_flags"] = list(explicit_flags)
+        return validate(cfg), "command line"
+
+    # 2. environment
+    env = os.environ.get(ENV_VAR)
+    if env:
+        cfg = dict(MINIMAL_CONFIG)
+        cfg["sun_flags"] = _split_flags(env)
+        return validate(cfg), f"${ENV_VAR}"
+
+    # 3. config file
+    path = find_config(cwd)
+    if path is not None:
+        return validate(load_config(path)), str(path)
+
+    # 4. interactive
+    if not interactive:
+        raise ConfigError(
+            "no Sun f77 flags configured and stdin is not a terminal.\n"
+            f"  Pass --sun=\"-g -O -KPIC -DSYSV\"\n"
+            f"  or set ${ENV_VAR}\n"
+            f"  or run 'f77port init' to create {CONFIG_NAME}\n"
+            f"  or use --preset sc42")
+
+    cfg, _ = _interactive_prompt(MINIMAL_CONFIG["sun_flags"])
+    cfg = validate(cfg)
+    if save:
+        target = pathlib.Path(cwd).resolve() / CONFIG_NAME
+        save_config(target, cfg)
+        print(f"\nsaved -> {target}  (edit it any time; add to .gitignore)", file=sys.stderr)
+    return cfg, "interactive (saved)"
