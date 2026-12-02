@@ -36,6 +36,9 @@ examples:
   # one file end to end: compile, compare, normalize, assemble
   f77port pair foo.f foo.sparc.s --compile
 
+  # a named set: ./cases/myTest.{sparc,x86}.{f,F,s} -> myTest.new.x86.s
+  f77port analyze ./cases myTest --compile
+
   # comparison only (no gfortran needed)
   f77port compare foo.sparc.s foo.x86.s --strict
 
@@ -493,6 +496,68 @@ def cmd_pair(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# analyze (set-based)
+# ---------------------------------------------------------------------------
+
+
+def cmd_analyze(args: argparse.Namespace) -> int:
+    """Analyze a named file set: <name>.{sparc,x86}.{f,F,s} in a directory."""
+    from . import sets as sets_mod
+
+    # Discover first: a missing set is a more useful error than a missing flag.
+    try:
+        sets_mod.discover(args.directory, args.name)
+    except sets_mod.SetError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 2
+
+    cfg = _resolve_config(args)
+    if cfg is None:
+        return 5
+
+    try:
+        res = sets_mod.analyze(
+            args.directory,
+            args.name,
+            compiler=args.compiler or cfg.get("compiler", "gfortran"),
+            sun_flags=cfg["sun_flags"],
+            extra_flags=(cfg.get("extra_compiler_flags") or []) + (args.extra or []),
+            compile_object=args.compile,
+            write=not args.dry_run,
+        )
+    except sets_mod.SetError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 2
+
+    print(sets_mod.render(res))
+    if args.json:
+        import json
+        print(json.dumps(_analysis_dict(res), indent=2))
+    return 0 if res.ok else 2
+
+
+def _analysis_dict(res) -> dict:
+    rep = res.report
+    return {
+        "set": res.files.name,
+        "directory": str(res.files.directory),
+        "verdict": res.verdict,
+        "generated_x86": res.generated_x86,
+        "files": {k: str(v) for k, v in res.files.found.items()},
+        "outputs": {"asm": str(res.new_asm) if res.new_asm else None,
+                    "obj": str(res.new_obj) if res.new_obj else None},
+        "ratios": (rep.ratios.sparc if rep else None),
+        "x86_ratios": (rep.ratios.x86 if rep else None),
+        "unroll_factor": (round(rep.ratios.unroll_factor, 4) if rep else None),
+        "ratio_ok": bool(rep.ratios.ok) if rep else None,
+        "leaks": rep.leaks.leaks if rep else None,
+        "instruction_diffs": res.diffs,
+        "notes": res.notes,
+        "problems": res.problems,
+    }
+
+
+# ---------------------------------------------------------------------------
 # parser
 # ---------------------------------------------------------------------------
 
@@ -614,6 +679,52 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--verify-partial", action="store_true",
                     help="print a PASS line on success")
     sp.set_defaults(func=cmd_normalize)
+
+    # -- analyze (set-based) ----------------------------------------------
+    sp = sub.add_parser(
+        "analyze",
+        help="analyze a named file set: DIR + NAME -> NAME.{sparc,x86}.{f,F,s}",
+        description="Locate every file in the set NAME.{sparc,x86}.{f,F,s} inside "
+                    "DIR, compare NAME.sparc.s against the x86 listing, and write "
+                    "NAME.new.x86.s (plus NAME.new.x86.o with --compile). "
+                    "NAME.sparc.s is required: the SPARC reference cannot be "
+                    "generated on this machine. Existing files are never modified.",
+        epilog="""\
+examples:
+  # analyze ./cases/myTest.{sparc.s, x86.s}
+  f77port analyze ./cases myTest
+
+  # compile NAME.x86.f here first (NAME.x86.s absent), then analyze + assemble
+  f77port analyze ./cases myTest --compile
+
+  # report only, write nothing
+  f77port analyze ./cases myTest --dry-run
+
+files understood (any subset; NAME.sparc.s is mandatory):
+  NAME.sparc.f  NAME.sparc.F  NAME.sparc.s    Solaris side (s required)
+  NAME.x86.f    NAME.x86.F    NAME.x86.s      x86 side (compiled if s absent)
+
+outputs:
+  NAME.new.x86.s   normalized assembly (FMA split, MXCSR guard)
+  NAME.new.x86.o   object, with --compile
+  NAME.new.x86.f   only if an agent edits the Fortran source
+""",
+        formatter_class=_Formatter)
+    sp.add_argument("directory", metavar="DIR",
+                    help="directory containing the set's files")
+    sp.add_argument("name", metavar="NAME",
+                    help='set base name, e.g. "myTest"')
+    _add_sun_source_opts(sp, long_form=False)
+    sp.add_argument("--compiler", metavar="EXE",
+                    help="Fortran compiler for NAME.x86.f (default: config/gfortran)")
+    sp.add_argument("--extra", nargs="*", metavar="FLAG",
+                    help="extra compiler flags inserted before -S")
+    sp.add_argument("--compile", action="store_true",
+                    help="also assemble NAME.new.x86.s into NAME.new.x86.o")
+    sp.add_argument("--dry-run", action="store_true",
+                    help="analyze and report only; write no files")
+    sp.add_argument("--json", action="store_true", help="also print a JSON summary")
+    sp.set_defaults(func=cmd_analyze)
 
     # -- pair -------------------------------------------------------------
     sp = sub.add_parser(

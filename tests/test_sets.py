@@ -1,0 +1,223 @@
+"""Tests for the set-based workflow (f77port analyze DIR NAME)."""
+
+import os
+import pathlib
+import tempfile
+import unittest
+
+from f77port import sets
+
+FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+SPARC_FIXTURE = FIXTURES / "sample.sparc.s"
+X86_FIXTURE = FIXTURES / "sample.x86.s"
+
+SAX_F = """\
+      SUBROUTINE SAXPY(N, S, X, A)
+      INTEGER N, I
+      DOUBLE PRECISION S, X(*), A(*)
+      DO 10 I = 1, N
+        A(I) = A(I) + X(I)*S
+   10 CONTINUE
+      RETURN
+      END
+"""
+
+
+class TestDiscover(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _touch(self, *names):
+        for n in names:
+            (self.dir / n).write_text("! x\n")
+
+    def test_finds_all_six(self):
+        self._touch("t.sparc.f", "t.sparc.F", "t.sparc.s",
+                    "t.x86.f", "t.x86.F", "t.x86.s")
+        f = sets.discover(self.dir, "t")
+        self.assertEqual(len(f.found), 6)
+        self.assertEqual(f.sparc_asm.name, "t.sparc.s")
+
+    def test_partial_set(self):
+        self._touch("t.sparc.s", "t.x86.f")
+        f = sets.discover(self.dir, "t")
+        self.assertEqual(sorted(f.found), ["sparc.s", "x86.f"])
+        self.assertIsNone(f.x86_asm)
+        self.assertEqual(f.x86_source.name, "t.x86.f")
+
+    def test_prefers_lowercase_source(self):
+        self._touch("t.sparc.s", "t.x86.f", "t.x86.F")
+        f = sets.discover(self.dir, "t")
+        self.assertEqual(f.x86_source.name, "t.x86.f")
+
+    def test_output_naming(self):
+        self._touch("t.sparc.s")
+        f = sets.discover(self.dir, "t")
+        self.assertEqual(f.out("s").name, "t.new.x86.s")
+        self.assertEqual(f.out("o").name, "t.new.x86.o")
+        self.assertEqual(f.out("f").name, "t.new.x86.f")
+
+    def test_missing_set_lists_patterns(self):
+        with self.assertRaises(sets.SetError) as cm:
+            sets.discover(self.dir, "ghost")
+        msg = str(cm.exception)
+        self.assertIn("ghost.sparc.s", msg)
+        self.assertIn("ghost.x86.f", msg)
+
+    def test_bad_directory(self):
+        with self.assertRaises(sets.SetError) as cm:
+            sets.discover(self.dir / "nope", "t")
+        self.assertIn("not a directory", str(cm.exception))
+
+
+class TestAnalyze(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make_set(self, with_x86_asm=True, with_source=True):
+        (self.dir / "myTest.sparc.s").write_text(SPARC_FIXTURE.read_text())
+        if with_x86_asm:
+            (self.dir / "myTest.x86.s").write_text(X86_FIXTURE.read_text())
+        if with_source:
+            (self.dir / "myTest.x86.f").write_text(SAX_F)
+
+    def test_full_set_passes_and_writes_new_files(self):
+        self._make_set()
+        res = sets.analyze(self.dir, "myTest")
+        self.assertEqual(res.verdict, "PASS", res.problems)
+        self.assertTrue(res.new_asm.is_file())
+        self.assertEqual(res.new_asm.name, "myTest.new.x86.s")
+        text = res.new_asm.read_text()
+        self.assertIn("stmxcsr", text)
+        self.assertIn("f77port normalized assembly", text)
+        self.assertIn("myTest.sparc.s", text)
+        # input files untouched
+        self.assertEqual((self.dir / "myTest.x86.s").read_text(),
+                         X86_FIXTURE.read_text())
+
+    def test_dry_run_writes_nothing(self):
+        self._make_set()
+        res = sets.analyze(self.dir, "myTest", write=False)
+        self.assertEqual(res.verdict, "PASS", res.problems)
+        self.assertIsNone(res.new_asm)
+        self.assertEqual(list(self.dir.glob("*.new.x86.*")), [])
+
+    def test_missing_sparc_asm_errors_with_recipe(self):
+        (self.dir / "myTest.x86.f").write_text(SAX_F)
+        with self.assertRaises(sets.SetError) as cm:
+            sets.analyze(self.dir, "myTest")
+        msg = str(cm.exception)
+        self.assertIn("missing myTest.sparc.s", msg)
+        self.assertIn("f77 -g -O -S", msg)
+        self.assertIn("Solaris", msg)
+
+    def test_missing_both_x86_forms_errors(self):
+        (self.dir / "myTest.sparc.s").write_text(SPARC_FIXTURE.read_text())
+        with self.assertRaises(sets.SetError) as cm:
+            sets.analyze(self.dir, "myTest")
+        self.assertIn("missing both", str(cm.exception))
+
+    def test_failure_verdict_on_leaky_assembly(self):
+        (self.dir / "myTest.sparc.s").write_text(SPARC_FIXTURE.read_text())
+        (self.dir / "myTest.x86.s").write_text(
+            (FIXTURES / "leaky.x86.s").read_text())
+        res = sets.analyze(self.dir, "myTest", write=False)
+        self.assertEqual(res.verdict, "FAIL")
+        self.assertTrue(any("fma" in p for p in res.problems))
+        self.assertTrue(any("x87" in p for p in res.problems))
+
+    def test_instruction_diff_recorded(self):
+        self._make_set()
+        res = sets.analyze(self.dir, "myTest", write=False)
+        # the MXCSR guard adds integer instructions
+        self.assertIn("int", res.diffs)
+        before, after = res.diffs["int"]
+        self.assertGreater(after, before)
+
+    def test_render_mentions_verdict_and_outputs(self):
+        self._make_set()
+        res = sets.analyze(self.dir, "myTest")
+        text = sets.render(res)
+        self.assertIn("set 'myTest'", text)
+        self.assertIn("VERDICT: PASS", text)
+        self.assertIn("myTest.new.x86.s", text)
+        self.assertIn("bit for bit", text)
+
+    def test_render_fail_advises_not_to_splice(self):
+        (self.dir / "myTest.sparc.s").write_text(SPARC_FIXTURE.read_text())
+        (self.dir / "myTest.x86.s").write_text(
+            (FIXTURES / "leaky.x86.s").read_text())
+        res = sets.analyze(self.dir, "myTest", write=False)
+        text = sets.render(res)
+        self.assertIn("VERDICT: FAIL", text)
+        self.assertIn("do not splice", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+class TestAnalyzeCli(unittest.TestCase):
+    """The analyze subcommand end to end."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+        (self.dir / "s.sparc.s").write_text(SPARC_FIXTURE.read_text())
+        (self.dir / "s.x86.s").write_text(X86_FIXTURE.read_text())
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _cli(self, argv):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from f77port import cli
+        out, err = io.StringIO(), io.StringIO()
+        old = os.getcwd()
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                try:
+                    code = cli.main(argv)
+                except SystemExit as exc:
+                    code = exc.code
+        finally:
+            os.chdir(old)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_analyze_ok(self):
+        code, out, err = self._cli([
+            "analyze", str(self.dir), "s",
+            "--sun=-g -O -KPIC -DSYSV", "--no-prompt", "--json"])
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("VERDICT: PASS", out)
+        self.assertIn('"verdict": "PASS"', out)
+        self.assertTrue((self.dir / "s.new.x86.s").is_file())
+
+    def test_analyze_help_lists_suffixes(self):
+        code, out, _ = self._cli(["analyze", "--help"])
+        self.assertEqual(code, 0)
+        for token in ("sparc.f", "sparc.s", "x86.F", "new.x86.s", "new.x86.o",
+                      "new.x86.f"):
+            self.assertIn(token, out)
+
+    def test_analyze_missing_set(self):
+        code, _, err = self._cli([
+            "analyze", str(self.dir), "ghost",
+            "--sun=-g -O", "--no-prompt"])
+        self.assertEqual(code, 2)
+        self.assertIn("no files for set", err)
+
+    def test_analyze_dry_run(self):
+        code, out, _ = self._cli([
+            "analyze", str(self.dir), "s",
+            "--sun=-g -O", "--no-prompt", "--dry-run"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(list(self.dir.glob("*.new.x86.*")), [])

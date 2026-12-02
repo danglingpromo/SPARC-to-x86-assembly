@@ -1,0 +1,350 @@
+"""Set-based analysis: work on a matched family of SPARC and x86 files.
+
+A "set" is a group of files sharing a base name and a fixed suffix pattern::
+
+    <name>.sparc.f     Fortran source as built on Solaris (optional)
+    <name>.sparc.F     preprocessed Fortran source (optional)
+    <name>.sparc.s     SPARC assembly produced by Sun f77 -S   (REQUIRED)
+    <name>.x86.f       Fortran source for the x86 build (optional)
+    <name>.x86.F       preprocessed Fortran source (optional)
+    <name>.x86.s       x86-64 assembly (generated if absent)
+
+Analysis compares ``<name>.sparc.s`` against the x86 listing, and writes improved
+versions with the suffix ``.new.x86.*`` so originals are never destroyed::
+
+    <name>.new.x86.s   normalized assembly (always written on success)
+    <name>.new.x86.o   assembled object (with --compile)
+    <name>.new.x86.f   corrected Fortran source (only if the agent edits source)
+
+The SPARC assembly cannot be synthesised here -- there is no SPARC compiler on the
+target -- so a missing ``<name>.sparc.s`` is a hard error that names the command to
+run on the Solaris box.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+
+from . import compare, normalize as norm_mod, flags as flags_mod
+
+#: suffix -> kind
+SOURCE_EXTS = ("f", "F")
+ASM_EXT = "s"
+SIDES = ("sparc", "x86")
+NEW_TAG = "new.x86"
+
+
+class SetError(RuntimeError):
+    """A problem that prevents analysis of the set."""
+
+
+@dataclass
+class SetFiles:
+    """Located files for one set."""
+
+    name: str
+    directory: pathlib.Path
+    found: dict[str, pathlib.Path] = field(default_factory=dict)
+
+    # convenience accessors -------------------------------------------------
+
+    def _get(self, side: str, ext: str) -> pathlib.Path | None:
+        return self.found.get(f"{side}.{ext}")
+
+    @property
+    def sparc_source(self) -> pathlib.Path | None:
+        return self._get("sparc", "f") or self._get("sparc", "F")
+
+    @property
+    def sparc_asm(self) -> pathlib.Path | None:
+        return self._get("sparc", "s")
+
+    @property
+    def x86_source(self) -> pathlib.Path | None:
+        return self._get("x86", "f") or self._get("x86", "F")
+
+    @property
+    def x86_asm(self) -> pathlib.Path | None:
+        return self._get("x86", "s")
+
+    # output paths ---------------------------------------------------------
+
+    def out(self, ext: str) -> pathlib.Path:
+        """``<name>.new.x86.<ext>`` in the set directory."""
+        return self.directory / f"{self.name}.{NEW_TAG}.{ext}"
+
+    def describe(self) -> str:
+        lines = [f"set {self.name!r} in {self.directory}"]
+        for key in sorted(self.found):
+            lines.append(f"  {key:<14} {self.found[key].name}")
+        for key in ("sparc.f", "sparc.F", "sparc.s", "x86.f", "x86.F", "x86.s"):
+            if key not in self.found:
+                lines.append(f"  {key:<14} (absent)")
+        return "\n".join(lines)
+
+
+def discover(directory: pathlib.Path | str, name: str) -> SetFiles:
+    """Find every ``<name>.<side>.<ext>`` file that exists in *directory*."""
+    d = pathlib.Path(directory)
+    if not d.is_absolute():
+        d = d.resolve()
+    if not d.is_dir():
+        raise SetError(f"not a directory: {d}")
+
+    found: dict[str, pathlib.Path] = {}
+    for side in SIDES:
+        for ext in (*SOURCE_EXTS, ASM_EXT):
+            p = d / f"{name}.{side}.{ext}"
+            if p.is_file():
+                found[f"{side}.{ext}"] = p
+
+    if not found:
+        # give a useful hint about what we looked for
+        want = ", ".join(f"{name}.{s}.{e}" for s in SIDES
+                         for e in (*SOURCE_EXTS, ASM_EXT))
+        raise SetError(f"no files for set {name!r} in {d}\n  looked for: {want}")
+
+    return SetFiles(name=name, directory=d, found=found)
+
+
+@dataclass
+class AnalysisResult:
+    files: SetFiles
+    report: compare.Report | None = None
+    x86_asm: pathlib.Path | None = None
+    generated_x86: bool = False
+    new_asm: pathlib.Path | None = None
+    new_obj: pathlib.Path | None = None
+    normalize_result: norm_mod.NormalizeResult | None = None
+    verdict: str = "unknown"
+    notes: list[str] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+    diffs: dict[str, tuple[int, int]] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return self.verdict == "PASS"
+
+
+def _compile_to_asm(source: pathlib.Path, out: pathlib.Path,
+                    compiler: str, gfortran_flags: list[str],
+                    extra: list[str]) -> None:
+    exe = shutil.which(compiler)
+    if exe is None:
+        raise SetError(f"compiler not found: {compiler}")
+    cmd = [exe, *extra, *gfortran_flags, "-S", str(source), "-o", str(out)]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise SetError(f"compiling {source.name} failed:\n{proc.stderr}")
+    if not out.is_file():
+        raise SetError(f"compiler produced no output for {source.name}")
+
+
+def _assemble(asm: pathlib.Path, obj: pathlib.Path) -> None:
+    exe = shutil.which("gcc")
+    if exe is None:
+        raise SetError("gcc not found; cannot assemble the normalized output")
+    proc = subprocess.run([exe, "-c", "-g", str(asm), "-o", str(obj)],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise SetError(f"assembling {asm.name} failed:\n{proc.stderr}")
+
+
+def _count_classes(text: str, dialect: str) -> dict[str, int]:
+    from . import asmparse
+    from .opclass import classify
+    counts: dict[str, int] = {}
+    for ln in asmparse.parse(text, dialect):
+        if ln.kind is not asmparse.Kind.INSTR:
+            continue
+        cls = classify(dialect, ln.mnemonic, ln.operands)
+        counts[cls.value] = counts.get(cls.value, 0) + 1
+    return counts
+
+
+def _verdict(report: compare.Report) -> tuple[str, list[str], list[str]]:
+    """Return (verdict, notes, problems) from a comparison report."""
+    problems: list[str] = []
+    notes: list[str] = []
+
+    if not report.leaks.clean:
+        for k, v in report.leaks.leaks.items():
+            problems.append(f"variance op present on x86: {k} x{v}")
+
+    if not report.ratios.ok:
+        if report.ratios.only_in_sparc:
+            problems.append("FP classes only on SPARC side: "
+                            + ", ".join(report.ratios.only_in_sparc))
+        if report.ratios.only_in_x86:
+            problems.append("FP classes only on x86 side: "
+                            + ", ".join(report.ratios.only_in_x86))
+        if report.ratios.worst_deviation > 0.25:
+            worst = max(report.ratios.deviations.items(), key=lambda kv: kv[1])
+            problems.append(f"class {worst[0]} share differs by {worst[1]:.3f}")
+
+    if report.sparc_loop is None:
+        notes.append("no loop body found in the SPARC listing "
+                     "(straight-line code; whole-file ratios used)")
+    if report.x86_loop is None and report.sparc_loop is not None:
+        notes.append("no loop body found in the x86 listing "
+                     "(compiler may have fully unrolled the loop)")
+
+    if problems:
+        return "FAIL", notes, problems
+    return "PASS", notes, problems
+
+
+HEADER = """\
+# f77port normalized assembly -- do not hand-edit blindly
+#   source set : {name}
+#   reference  : {sparc}
+#   derived from: {origin}
+# Reproduces SPARC binary64 rounding: FMA split into mul+add, MXCSR forced to
+# round-to-nearest with FTZ/DAZ clear (restored on return). Generated by
+# 'f77port analyze'.
+"""
+
+
+def analyze(directory: pathlib.Path | str,
+            name: str,
+            *,
+            compiler: str = "gfortran",
+            sun_flags: list[str] | None = None,
+            extra_flags: list[str] | None = None,
+            compile_object: bool = False,
+            write: bool = True) -> AnalysisResult:
+    """Locate, compare and normalize one set. Never destroys input files."""
+    files = discover(directory, name)
+    res = AnalysisResult(files=files)
+    extra = list(extra_flags or [])
+
+    # --- 1. SPARC reference is mandatory --------------------------------
+    if files.sparc_asm is None:
+        raise SetError(
+            f"missing {name}.sparc.s in {files.directory}\n"
+            f"  The SPARC assembly is the reference and cannot be generated on "
+            f"this machine.\n"
+            f"  On the Solaris box run:\n"
+            f"    f77 -g -O -S {name}.f -o {name}.sparc.s\n"
+            f"  (add -KPIC -DSYSV if that is how the object was built) and copy "
+            f"it here.")
+
+    # --- 2. x86 listing: use it, or compile it --------------------------
+    x86_asm = files.x86_asm
+    if x86_asm is None:
+        if files.x86_source is None:
+            raise SetError(
+                f"missing both {name}.x86.s and {name}.x86.f/.F in "
+                f"{files.directory}\n"
+                f"  Provide the x86 assembly, or the Fortran source so it can be "
+                f"compiled here.")
+        tr = flags_mod.translate(sun_flags or ["-g", "-O", "-KPIC", "-DSYSV"])
+        x86_asm = files.directory / f"{name}.x86.s"
+        _compile_to_asm(files.x86_source, x86_asm, compiler,
+                        tr.gfortran_flags, extra)
+        res.generated_x86 = True
+        res.notes.append(f"generated {x86_asm.name} from {files.x86_source.name}")
+    res.x86_asm = x86_asm
+
+    # --- 3. compare -----------------------------------------------------
+    sparc_text = files.sparc_asm.read_text(errors="replace")
+    x86_text = x86_asm.read_text(errors="replace")
+    report = compare.build_report(sparc_text, x86_text)
+    res.report = report
+    verdict, notes, problems = _verdict(report)
+    res.verdict = verdict
+    res.notes.extend(notes)
+    res.problems.extend(problems)
+
+    # --- 4. normalize ---------------------------------------------------
+    norm = norm_mod.normalize(x86_text,
+                              expand_fmas=True,
+                              add_guard=True,
+                              shim_calls=False,
+                              check=True)
+    res.normalize_result = norm
+
+    if norm.unsupported:
+        res.verdict = "FAIL"
+        res.problems.append(f"cannot normalize: {norm.unsupported}")
+        return res
+    if norm.verify is not None and not norm.verify.ok:
+        res.verdict = "FAIL"
+        res.problems.extend(norm.verify.problems)
+        return res
+
+    # instruction-class deltas between the original and the new listing
+    before = _count_classes(x86_text, "x86")
+    after = _count_classes(norm.text, "x86")
+    for key in sorted(set(before) | set(after)):
+        b, a = before.get(key, 0), after.get(key, 0)
+        if a != b:
+            res.diffs[key] = (b, a)
+
+    # --- 5. write outputs ----------------------------------------------
+    if write:
+        header = HEADER.format(name=name,
+                               sparc=files.sparc_asm.name,
+                               origin=x86_asm.name)
+        new_asm = files.out("s")
+        new_asm.write_text(header + norm.text)
+        res.new_asm = new_asm
+
+        if compile_object:
+            new_obj = files.out("o")
+            _assemble(new_asm, new_obj)
+            res.new_obj = new_obj
+
+    return res
+
+
+def render(res: AnalysisResult) -> str:
+    """Human-readable report for one set."""
+    out: list[str] = []
+    out.append("=" * 72)
+    out.append(f"f77port analyze -- set {res.files.name!r}")
+    out.append("=" * 72)
+    out.append("")
+    out.append(res.files.describe())
+    out.append("")
+
+    if res.report is not None:
+        out.append(res.report.render())
+        out.append("")
+
+    if res.diffs:
+        out.append("-- instruction-class changes in the new assembly --")
+        for key, (before, after) in res.diffs.items():
+            arrow = "->" if after < before else "->"
+            out.append(f"  {key:<15} {before:>5} {arrow} {after:<5}")
+        out.append("")
+
+    if res.notes:
+        out.append("-- notes --")
+        for n in res.notes:
+            out.append(f"  * {n}")
+        out.append("")
+
+    if res.problems:
+        out.append("-- problems --")
+        for p in res.problems:
+            out.append(f"  ! {p}")
+        out.append("")
+
+    if res.new_asm is not None:
+        out.append("-- output --")
+        out.append(f"  {res.new_asm}")
+        if res.new_obj is not None:
+            out.append(f"  {res.new_obj}")
+        out.append("")
+
+    out.append(f"VERDICT: {res.verdict}")
+    if res.ok:
+        out.append("  arithmetic should match the SPARC reference bit for bit;")
+        out.append("  only transcendental (libm) results may differ, by a few ulp.")
+    else:
+        out.append("  do not splice the object yet -- resolve the problems above.")
+    return "\n".join(out)

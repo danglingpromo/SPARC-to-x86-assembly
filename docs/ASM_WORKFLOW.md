@@ -66,6 +66,54 @@ f77port flags --audit-summary   # show the mapped flags and why each is present
 
 ---
 
+## 1b. Set-based workflow: `f77port analyze DIR NAME`
+
+If your files are laid out as a matched set, one command does the whole job:
+
+```
+DIR/
+  NAME.sparc.f   NAME.sparc.F   NAME.sparc.s     <- Solaris side (.s required)
+  NAME.x86.f     NAME.x86.F     NAME.x86.s       <- x86 side (.s made if absent)
+```
+
+```sh
+f77port analyze ./cases myTest                 # compare + write NAME.new.x86.s
+f77port analyze ./cases myTest --compile       # ...and assemble NAME.new.x86.o
+f77port analyze ./cases myTest --dry-run       # report only
+f77port analyze ./cases myTest --json          # machine-readable summary
+```
+
+What it does, in order:
+
+1. **discovers** every `NAME.{sparc,x86}.{f,F,s}` present (any subset);
+2. **requires `NAME.sparc.s`** — the SPARC reference cannot be produced on the
+   target machine, so if it is missing you get the exact command to run on the
+   Solaris box: `f77 -g -O -S NAME.f -o NAME.sparc.s`;
+3. **compiles `NAME.x86.f`/`.F`** with the mapped audit flags if `NAME.x86.s`
+   is absent (uses `NAME.x86.s` as-is otherwise, so a build you already trust is
+   never overwritten);
+4. **compares** the two listings — op-class ratios, unroll factor, variance leaks,
+   dominant loop body — and gives a **PASS/FAIL verdict**;
+5. **normalizes** the x86 listing (FMA split, MXCSR guard) and re-verifies;
+6. **writes** `NAME.new.x86.s` (+ `.o` with `--compile`, + `.f` only if an agent
+   edits source). **Nothing existing is ever modified.**
+
+The `.new.x86.s` file carries a header naming the set, the SPARC reference and the
+listing it was derived from:
+
+```
+# f77port normalized assembly -- do not hand-edit blindly
+#   source set : myTest
+#   reference  : myTest.sparc.s
+#   derived from: myTest.x86.s
+```
+
+Interpretation follows `docs/FLOATING_POINT.md`: `PASS` means arithmetic matches
+the reference bit for bit and only transcendental calls may differ by a few ulp.
+`FAIL` lists exactly what is wrong and tells you not to splice the object yet.
+
+---
+
 ## 2. The one command you will mostly use
 
 ```sh

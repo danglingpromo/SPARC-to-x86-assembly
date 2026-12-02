@@ -38,6 +38,9 @@ python3 -m f77port normalize foo.x86.s -o foo.f77port.s
 
 # All of the above for one file (compile foo.f, compare, normalize, assemble)
 python3 -m f77port pair foo.f foo.sparc.s --compile
+
+# Set-based: analyze ./cases/myTest.{sparc,x86}.{f,F,s} and write myTest.new.x86.s
+python3 -m f77port analyze ./cases myTest --compile
 ```
 
 What `normalize` does:
