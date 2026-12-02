@@ -14,12 +14,23 @@ Why the transformations exist: [`FLOATING_POINT.md`](FLOATING_POINT.md).
 
 ## 1. Getting a reference listing
 
-The SPARC `.s` must come from the Solaris box. Sun's `-S` writes `foo.s` next to
-`foo.f`, so move it:
+The SPARC `.s` must come from the Solaris 9 box, built with the same `f77` that
+produced the shipped binaries. Sun's `-S` writes `foo.s` next to `foo.f`, so move
+it:
 
 ```sh
-f77 -g -O -S foo.f && mv foo.s foo.sparc.s
+f77 -g -O -KPIC -DSYSV -xarch=v9 -S foo.f && mv foo.s foo.sparc.s
 ```
+
+`-xarch=v9` is not optional. It is what makes `f77` emit 64-bit UltraSPARC code;
+drop it and the compiler silently targets 32-bit SPARC, which changes every
+instruction and most of the ABI. `f77port init` reads it out of the flag list and
+records `sparc_mode` accordingly.
+
+32-bit `-xarch=v8plus` builds are supported — it is the flag, not the CPU, that
+decides. `v8plus` is 32-bit user code on a v9 kernel, so pointers are 32-bit even
+though the hardware is 64-bit; the tool records that and does not assume v9 just
+because the machine is an UltraSPARC.
 
 Use the production build's flags. `-O` and `-O2` select different instructions but
 the same arithmetic. `-fast` does not, and `f77port flags` says so:
@@ -63,12 +74,16 @@ long lines need `-ffixed-line-length-none`.
 
 ## 4. Libraries
 
+Solaris 9 `f77` is Sun WorkShop/Forte, which links some of these by default rather
+than on request — so they appear in link lines that nobody wrote.
+
 | Sun | Replacement |
 |---|---|
 | `libF77` | nothing — `libgfortran` provides the helpers |
 | `libU77` | gfortran GNU intrinsics cover most: `GETENV`, `SYSTEM`, `TIME`, `ETIME`, `IDATE`, `HOSTNM`, `GETLOG`, `GETCWD`, `GETPID`, `FSEEK`, `FTELL`, `FLUSH`, `SIGNAL`, `ALARM`, `SLEEP`, `KILL`, `LINK`, `UNLINK`, `RENAME`, `STAT`, `IERRNO`, `ABORT`, `IRAND`, `RAND`. Port only what the source actually calls |
 | `libsunmath` | C99 `<math.h>`/`<fenv.h>`; quad `_Q_*` → `libquadmath` (§7.3) |
 | `libsunimath` | native on x86-64 — delete the calls |
+| `libfsu`, `libfui`, `libmopt` | nothing — Sun Studio Fortran I/O and math optimiser. `libgfortran` provides the I/O; the optimiser has no role once the audit flags are on |
 | `libsunperf` / `-xlic_lib=sunperf` | `-lopenblas -llapack`; symbol mangling is identical |
 | `-lsocket -lnsl` | drop — in glibc |
 | `-ldl` | keep on RHEL 8 (glibc 2.28 predates the libc merge) |
@@ -78,7 +93,7 @@ is C.
 
 ## 5. Flags
 
-`f77port flags --sun="-g -O -KPIC -DSYSV"` produces the audit set. It is the only
+`f77port flags --sun="-g -O -KPIC -DSYSV -xarch=v9"` produces the audit set. It is the only
 set under which the tool's guarantee is reachable:
 
 ```make

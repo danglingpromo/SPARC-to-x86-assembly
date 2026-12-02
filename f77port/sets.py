@@ -2,7 +2,7 @@
 
 A "set" is a group of files sharing a base name and a fixed suffix pattern::
 
-    <name>.sparc.f     Fortran source as built on Solaris (optional)
+    <name>.sparc.f     Fortran source as built on Solaris 9 (optional)
     <name>.sparc.F     preprocessed Fortran source (optional)
     <name>.sparc.s     SPARC assembly produced by Sun f77 -S   (REQUIRED)
     <name>.x86.f       Fortran source for the x86 build (optional)
@@ -17,7 +17,7 @@ versions with the suffix ``.new.x86.*`` so originals are never destroyed::
 
 The SPARC assembly cannot be synthesised here -- there is no SPARC compiler on the
 target -- so a missing ``<name>.sparc.s`` is a hard error that names the command to
-run on the Solaris box.
+run on the Solaris 9 box.
 """
 
 from __future__ import annotations
@@ -226,10 +226,12 @@ def analyze(directory: pathlib.Path | str,
             f"missing {name}.sparc.s in {files.directory}\n"
             f"  The SPARC assembly is the reference and cannot be generated on "
             f"this machine.\n"
-            f"  On the Solaris box run:\n"
-            f"    f77 -g -O -S {name}.f -o {name}.sparc.s\n"
-            f"  (add -KPIC -DSYSV if that is how the object was built) and copy "
-            f"it here.")
+            f"  On the Solaris 9 box run:\n"
+            f"    f77 -g -O -KPIC -DSYSV -xarch=v9 -S {name}.f\n"
+            f"  then rename the {name}.s it writes to {name}.sparc.s and copy "
+            f"it here.  Keep the production flags: -xarch=v9 is what makes f77 "
+            f"emit 64-bit UltraSPARC code, and dropping it changes every "
+            f"instruction in the listing.")
 
     # --- 2. x86 listing: use it, or compile it --------------------------
     x86_asm = files.x86_asm

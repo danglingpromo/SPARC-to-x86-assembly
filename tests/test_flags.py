@@ -17,9 +17,45 @@ class TestFlagTranslation(unittest.TestCase):
         self.assertIn("-DSYSV", joined)
         self.assertEqual(tr.errors, [])
 
+    def test_solaris9_xarch_v9_sets_sparc_mode(self):
+        """-xarch=v9 is what makes Solaris 9 emit 64-bit UltraSPARC code."""
+        tr = translate(["-g", "-O", "-KPIC", "-DSYSV", "-xarch=v9"])
+        self.assertEqual(tr.sparc_mode, "v9")
+        # it is a SPARC ISA selector, so it must be dropped, not passed on
+        self.assertNotIn("-xarch=v9", tr.gfortran_flags)
+        self.assertFalse(any("unrecognised" in w for w in tr.warnings))
+
+    def test_xarch_v9_variants_all_map(self):
+        for isa in ("v9", "v9a", "v9b"):
+            self.assertEqual(translate([f"-xarch={isa}"]).sparc_mode, "v9", isa)
+        for isa in ("v8plus", "v8plusa", "v8plusb"):
+            self.assertEqual(translate([f"-xarch={isa}"]).sparc_mode, "v8plus", isa)
+        self.assertEqual(translate(["-xarch=v8"]).sparc_mode, "v8")
+
+    def test_xarch_unknown_value_warns(self):
+        tr = translate(["-xarch=nonsense"])
+        self.assertIsNone(tr.sparc_mode)
+        self.assertTrue(any("-xarch=nonsense" in w for w in tr.warnings))
+
+    def test_other_machine_selectors_dropped_not_unrecognised(self):
+        """-xtarget/-xchip/-xcache take =value too; exact-token matching missed them."""
+        for flag in ("-xtarget=native", "-xchip=ultra3", "-xcache=16/32/4:8192/4/1"):
+            tr = translate(["-O", flag])
+            self.assertNotIn(flag, tr.gfortran_flags, flag)
+            self.assertFalse(any("unrecognised" in w for w in tr.warnings), flag)
+            self.assertTrue(any(flag in w for w in tr.warnings), flag)
+
+    def test_sun_studio_libs_dropped(self):
+        """-lfsu/-lfui are Sun Studio defaults with no glibc counterpart."""
+        for lib in ("-lfsu", "-lfui", "-lmopt"):
+            tr = translate(["-O", lib])
+            self.assertNotIn(lib, tr.gfortran_flags, lib)
+            self.assertTrue(any(lib in w for w in tr.warnings), lib)
+
     def test_audit_defaults_exact(self):
         tr = translate([])
         self.assertEqual(tr.gfortran_flags, AUDIT_FLAGS)
+        self.assertIsNone(tr.sparc_mode)
 
     def test_no_fast_math_ever(self):
         tr = translate(["-fast", "-O3"])

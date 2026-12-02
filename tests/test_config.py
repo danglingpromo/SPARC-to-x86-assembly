@@ -22,7 +22,8 @@ class TestConfigFile(unittest.TestCase):
 
     def test_validate_minimal(self):
         cfg = config.validate({})
-        self.assertEqual(cfg["sun_flags"], ["-g", "-O", "-KPIC", "-DSYSV"])
+        self.assertEqual(cfg["sun_flags"],
+                         ["-g", "-O", "-KPIC", "-DSYSV", "-xarch=v9"])
         self.assertEqual(cfg["sparc_mode"], "v9")
         self.assertEqual(cfg["sparc_bits"], 64)
 
@@ -178,6 +179,46 @@ class TestCliCommands(unittest.TestCase):
         self.assertEqual(code, 0, out)
         cfg = json.loads((self.dir / ".f77port.json").read_text())
         self.assertEqual(cfg["sun_flags"], ["-g", "-O", "-KPIC", "-DSYSV"])
+        self.assertEqual(cfg["sparc_mode"], "v9")
+
+    def test_init_solaris9_preset(self):
+        code, out, _ = run_cli(["init", "--preset", "solaris9"], cwd=self.dir)
+        self.assertEqual(code, 0, out)
+        cfg = json.loads((self.dir / ".f77port.json").read_text())
+        self.assertIn("-xarch=v9", cfg["sun_flags"])
+        self.assertEqual(cfg["sparc_mode"], "v9")
+        self.assertEqual(cfg["sparc_bits"], 64)
+
+    def test_init_derives_mode_from_xarch_v9(self):
+        """Solaris 9 on UltraSPARC: -xarch=v9 is the only statement of word size."""
+        code, out, _ = run_cli(
+            ["init", "--sun=-g -O -KPIC -DSYSV -xarch=v9"], cwd=self.dir)
+        self.assertEqual(code, 0, out)
+        cfg = json.loads((self.dir / ".f77port.json").read_text())
+        self.assertEqual(cfg["sparc_mode"], "v9")
+        self.assertEqual(cfg["sparc_bits"], 64)
+
+    def test_init_derives_mode_from_xarch_v8plus(self):
+        """v8plus is 32-bit user code; deriving v9 here would be wrong."""
+        code, out, _ = run_cli(
+            ["init", "--sun=-g -O -xarch=v8plus"], cwd=self.dir)
+        self.assertEqual(code, 0, out)
+        cfg = json.loads((self.dir / ".f77port.json").read_text())
+        self.assertEqual(cfg["sparc_mode"], "v8plus")
+        self.assertEqual(cfg["sparc_bits"], 32)
+
+    def test_init_explicit_mode_beats_xarch(self):
+        code, out, _ = run_cli(
+            ["init", "--sun=-g -O -xarch=v9", "--sparc-mode", "v8"], cwd=self.dir)
+        self.assertEqual(code, 0, out)
+        cfg = json.loads((self.dir / ".f77port.json").read_text())
+        self.assertEqual(cfg["sparc_mode"], "v8")
+        self.assertEqual(cfg["sparc_bits"], 32)
+
+    def test_init_without_xarch_defaults_to_v9(self):
+        code, out, _ = run_cli(["init", "--sun=-g -O"], cwd=self.dir)
+        self.assertEqual(code, 0, out)
+        cfg = json.loads((self.dir / ".f77port.json").read_text())
         self.assertEqual(cfg["sparc_mode"], "v9")
 
     def test_init_refuses_overwrite(self):

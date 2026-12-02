@@ -1,12 +1,13 @@
 # SPARC-to-x86-assembly
 
-Make a SPARC (Sun WorkShop `f77`) build produce the same floating-point results on
-x86-64. Takes a SPARC `.s` file as the reference, compares an x86 build against it,
-and rewrites the x86 assembly so it rounds identically.
+Make a Solaris 9 / UltraSPARC v9 build (Sun WorkShop `f77`) produce the same
+floating-point results on x86-64. Takes the SPARC `.s` file as the reference,
+compares an x86 build against it, and rewrites the x86 assembly so it rounds
+identically.
 
 **Hard constraint:** the SPARC `.s` is an *input*. It cannot be produced on the
-target machine (no SPARC compiler). If it is missing, the tool tells you the `f77`
-command to run on the Solaris box and stops.
+target machine (no SPARC compiler). If it is missing, the tool prints the `f77`
+command to run on the Solaris 9 box and stops.
 
 ---
 
@@ -26,7 +27,7 @@ Inputs in `./cases` (any subset; **`myTest.sparc.s` required**):
 
 | File | Role |
 |---|---|
-| `myTest.sparc.s` | **required** — SPARC reference (`f77 -g -O -S`) |
+| `myTest.sparc.s` | **required** — SPARC reference (`f77 -g -O -KPIC -DSYSV -xarch=v9 -S`) |
 | `myTest.x86.f` / `.x86.F` | compiled here if `myTest.x86.s` is absent |
 | `myTest.x86.s` | used as-is if present; never overwritten |
 | `myTest.sparc.f` / `.sparc.F` | informational only |
@@ -52,8 +53,9 @@ Outputs (new files only; existing files are never modified):
 
 ## Rules for an agent
 
-1. **Never invent the Sun flags.** Use `f77port init --preset sc42` (or
-   `--sun="-g -O -KPIC -DSYSV"`), then let every command read `.f77port.json`.
+1. **Never invent the Sun flags.** Use `f77port init --preset solaris9` (or
+   `--sun="-g -O -KPIC -DSYSV -xarch=v9"`), then let every command read
+   `.f77port.json`.
 2. **Trust the verdict.** `PASS` = arithmetic is bit-identical to the reference;
    only `exp/log/sin/pow` may differ by a few ulp. `FAIL` = do not splice.
 3. **Never edit a `.sparc.s`.** It is the ground truth.
@@ -63,7 +65,7 @@ Outputs (new files only; existing files are never modified):
 ## Other commands
 
 ```sh
-f77port flags --sun="-g -O -KPIC -DSYSV"    # sun flags -> gfortran audit flags
+f77port flags --sun="-g -O -KPIC -DSYSV -xarch=v9"  # sun flags -> gfortran audit flags
 f77port compare a.sparc.s b.x86.s --strict  # ratios, leaks, loop body
 f77port normalize b.x86.s -o b.new.x86.s    # rewrite one listing
 f77port pair foo.f foo.sparc.s --compile    # single file end to end

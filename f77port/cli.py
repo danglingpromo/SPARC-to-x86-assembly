@@ -28,10 +28,10 @@ PROG = "f77port"
 EPILOG = """\
 examples:
   # first time in a project: record how the SPARC build was made
-  f77port init --preset sc42
+  f77port init --preset solaris9
 
   # what sun flags did this compiler use? (prints gfortran equivalents)
-  f77port flags --sun="-g -O -KPIC -DSYSV"
+  f77port flags --sun="-g -O -KPIC -DSYSV -xarch=v9"
 
   # one file end to end: compile, compare, normalize, assemble
   f77port pair foo.f foo.sparc.s --compile
@@ -128,9 +128,20 @@ def cmd_init(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 5
 
-    if args.sparc_mode:
-        cfg["sparc_mode"] = args.sparc_mode
-        cfg["sparc_bits"] = 64 if args.sparc_mode == "v9" else 32
+    # -xarch= in the flag list is the best evidence of word size; an explicit
+    # --sparc-mode still wins over it.  MINIMAL_CONFIG carries a default mode,
+    # so drop it first or the derivation would never run.
+    explicit_mode = args.sparc_mode
+    derived_mode = flags_mod.translate(cfg["sun_flags"]).sparc_mode
+    cfg.pop("sparc_mode", None)
+    cfg.pop("sparc_bits", None)
+    if explicit_mode:
+        cfg["sparc_mode"] = explicit_mode
+    elif derived_mode is not None:
+        cfg["sparc_mode"] = derived_mode
+    else:
+        cfg["sparc_mode"] = config_mod.MINIMAL_CONFIG["sparc_mode"]
+    cfg["sparc_bits"] = 64 if cfg["sparc_mode"] == "v9" else 32
     if args.compiler:
         cfg["compiler"] = args.compiler
 
@@ -147,6 +158,9 @@ def cmd_init(args: argparse.Namespace) -> int:
     print(f"  compiler    : {cfg['compiler']}")
     gf = flags_mod.translate(cfg["sun_flags"])
     print(f"  -> gfortran : {' '.join(gf.gfortran_flags)}")
+    if gf.sparc_mode is not None and gf.sparc_mode != cfg["sparc_mode"]:
+        print(f"  note        : {cfg['sun_flags'][0] if cfg['sun_flags'] else ''}"
+              f"... -xarch says {gf.sparc_mode}; config says {cfg['sparc_mode']}")
     if gf.warnings:
         print("  warnings:")
         for w in gf.warnings:
@@ -570,7 +584,7 @@ def _add_sun_source_opts(sp: argparse.ArgumentParser, *, long_form: bool) -> Non
     """Options controlling how the Sun f77 flags are obtained."""
     sp.add_argument("--sun", dest="flag_string", action="append", metavar="FLAGS",
                     help='Sun f77 flags as one quoted string, '
-                         'e.g. --sun="-g -O -KPIC -DSYSV"')
+                         'e.g. --sun="-g -O -KPIC -DSYSV -xarch=v9"')
     sp.add_argument("--preset", metavar="NAME",
                     help=f"use a known preset ({', '.join(config_mod.PRESETS)})")
     sp.add_argument("--config", metavar="FILE",
@@ -601,7 +615,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--preset", metavar="NAME",
                     help=f"start from a known preset ({', '.join(config_mod.PRESETS)})")
     sp.add_argument("--sun", metavar="FLAGS",
-                    help='Sun f77 flags, e.g. --sun="-g -O -KPIC -DSYSV"')
+                    help='Sun f77 flags, e.g. --sun="-g -O -KPIC -DSYSV -xarch=v9"')
     sp.add_argument("--sparc-mode", choices=config_mod.SPARC_MODES,
                     help="SPARC target mode (v8=32-bit, v9=64-bit)")
     sp.add_argument("--compiler", help="Fortran compiler to use (default gfortran)")
@@ -701,7 +715,7 @@ examples:
   f77port analyze ./cases myTest --dry-run
 
 files understood (any subset; NAME.sparc.s is mandatory):
-  NAME.sparc.f  NAME.sparc.F  NAME.sparc.s    Solaris side (s required)
+  NAME.sparc.f  NAME.sparc.F  NAME.sparc.s    Solaris 9 side (s required)
   NAME.x86.f    NAME.x86.F    NAME.x86.s      x86 side (compiled if s absent)
 
 outputs:

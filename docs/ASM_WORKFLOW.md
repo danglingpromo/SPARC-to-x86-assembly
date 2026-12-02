@@ -8,7 +8,7 @@ For *why* the transformations exist see `FLOATING_POINT.md`.
 ## 0. Prerequisites — do this once per project
 
 ```sh
-f77port init --preset sc42           # writes .f77port.json
+f77port init --preset solaris9       # writes .f77port.json
 f77port doctor                       # confirm gfortran + audit flags work
 ```
 
@@ -16,14 +16,17 @@ f77port doctor                       # confirm gfortran + audit flags work
 
 ```json
 {
-  "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV"],
+  "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV", "-xarch=v9"],
   "sparc_mode": "v9",
   "compiler": "gfortran",
   "extra_compiler_flags": []
 }
 ```
 
-`sparc_mode` decides word size: `v8`/`v8plus` → 32-bit, `v9` → 64-bit.
+`sparc_mode` decides word size: `v8`/`v8plus` → 32-bit, `v9` → 64-bit. When the
+flag list contains `-xarch=`, `f77port init` derives the mode from it — that is the
+flag that makes Solaris 9 `f77` emit 64-bit UltraSPARC code, so leaving it out of
+the config would misrepresent the reference.
 
 **Sun-flag resolution order — first hit wins:**
 
