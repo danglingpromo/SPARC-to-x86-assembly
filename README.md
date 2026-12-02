@@ -97,6 +97,63 @@ vector reassociation, FTZ. See [`docs/FLOATING_POINT.md`](docs/FLOATING_POINT.md
 `tests/test_high_loop_drift.py` asserts the normalized build is bit-identical to a
 two-rounding reference over 10,000 iterations.
 
+## Validation against real SPARC
+
+The test suite proves the normalized build matches a *modelled* two-rounding
+reference. It does not prove the flag set matches real SPARC hardware. That was
+checked separately, on a development machine, by cross-compiling to SPARC and
+executing the result under QEMU, then comparing against x86 `gfortran 8.5` (the
+RHEL 8 compiler, which is the deployment target).
+
+Nine 10,000-iteration programs, run three ways, outputs compared bit for bit:
+
+| case | shape | audit flags | 8.5 default |
+|---|---|---|---|
+| `itermap` | `x = x*a + b` | identical | **differs** |
+| `drift` | `x = x*a + b`, plus a sum | identical | **differs** |
+| `polyeval` | Horner degree-8 with feedback | identical | **differs** |
+| `traprule` | 10,000-panel quadrature | identical | **differs** |
+| `chaos` | logistic map, r=3.9 | identical | identical |
+| `accum` | `Σ 0.1` in double | identical | identical |
+| `spaccum` | `Σ 1e-7` in single | identical | identical |
+| `verlet` | `x = x - d*dt` | identical | identical |
+| `exprmix` | three multiply-add groupings | identical | identical |
+
+**9/9 bit-identical with the audit set; 5/9 without it.** The four failures are
+all one mechanism: gfortran 8.5 defaults to FMA contraction, emitting
+`vfmadd132sd` for `a*b + c`, which rounds once instead of twice. SPARC has no
+FMA, so those builds drift (~1.2e-13 on a 10,000-iteration loop).
+
+The five that survive unguarded are the reason a tolerance-based test is not
+enough: they produce plausible, wrong-in-principle numbers.
+
+### Transcendentals are a separate contract
+
+A 1600-argument sweep (8 families) compared as raw 64-bit hex patterns, glibc on
+both architectures:
+
+| test | args | differ | max ulp |
+|---|---|---|---|
+| `sin` wide range | 200 | 1 (0.5%) | 1 |
+| `sin` large args (1234.5·n) | 200 | **0** | 0 |
+| `cos` wide range | 200 | 0 | 0 |
+| `log` near 1 (cancellation) | 200 | **0** | 0 |
+| `log` across decades | 200 | 0 | 0 |
+| `exp` wide range | 200 | 0 | 0 |
+| `x**1.7` | 200 | 1 (0.5%) | 1 |
+| `atan` wide range | 200 | 0 | 0 |
+| **total** | **1600** | **2 (0.1%)** | **1** |
+
+Only 1 ulp at 0.1% of arguments — and zero at large-argument `sin` and
+`log` near 1, where divergence usually appears. This is **not** the 1–3 ulp
+commonly assumed, and it is the reason `PASS` reports transcendental drift
+separately rather than calling every case bit-identical.
+
+Note this measures glibc-SPARC against glibc-x86 only. Sun's `libsunmath` is a
+different implementation and was not available for comparison, so its difference
+from glibc remains unmeasured. Treat transcendental calls as a tolerance, never
+as bit-identity.
+
 ## Docs
 
 | File | Purpose |
