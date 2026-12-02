@@ -1,4 +1,4 @@
-# PLAN — rebuilding `f77-to-gfortran` as a working toolchain
+# PLAN — rebuilding `SPARC-to-x86-assembly` as a working toolchain
 
 **Goal:** given a SPARC `f77 -S` assembly file (reference, produced on the Solaris box) and
 the *same-named* Fortran source, produce an x86-64 object/assembly for that one source file
