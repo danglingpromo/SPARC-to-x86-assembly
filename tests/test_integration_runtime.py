@@ -180,3 +180,129 @@ int main(void){
 
 if __name__ == "__main__":
     unittest.main()
+
+@unittest.skipIf(GCC is None, "gcc not available")
+class TestFortranFmaEquivalence(unittest.TestCase):
+    """Prove that f77port's FMA split makes Fortran match SPARC double rounding.
+
+    This is the whole point of the tool: `A*B + C` compiled with FMA contracts
+    two roundings into one and gives a different answer than the SPARC reference.
+    After normalize, the result must match the two-rounding value exactly.
+    """
+
+    FORTRAN = """
+      DOUBLE PRECISION FUNCTION POLY(A, B, C)
+      DOUBLE PRECISION A, B, C
+      POLY = A*B + C
+      END
+"""
+    DRIVER = r"""
+#include <stdio.h>
+#include <string.h>
+extern double poly_(double*, double*, double*);
+int main(void){
+    unsigned long long ab = 0x3FF0000000000001ULL;  /* 1 + 2^-52 */
+    unsigned long long bb = 0x3FEFFFFFFFFFFFFFULL;  /* 1 - 2^-52 */
+    double a, b, c = -1.0;
+    memcpy(&a, &ab, 8); memcpy(&b, &bb, 8);
+    printf("%.20g\n", poly_(&a, &b, &c));
+    return 0;
+}
+"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run(self, *cmd, **kw):
+        return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+    def test_fma_split_matches_two_roundings(self):
+        d = self.dir
+        (d / "fma.f").write_text(self.FORTRAN)
+        (d / "t.c").write_text(self.DRIVER)
+        r = self._run(GCC, "-O2", "-march=native", "-ffp-contract=fast",
+                      "-fno-tree-vectorize", "-S", "fma.f", "-o", "fma.fma.s",
+                      cwd=str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("madd", (d / "fma.fma.s").read_text(),
+                      "compiler did not emit an FMA; test cannot run")
+
+        from f77port import normalize
+        res = normalize.normalize((d / "fma.fma.s").read_text())
+        self.assertTrue(res.verify.ok, res.verify.problems)
+        self.assertNotIn("madd", res.text)
+        (d / "fma.split.s").write_text(res.text)
+
+        for asm, obj in (("fma.fma.s", "fma.fma.o"),
+                         ("fma.split.s", "fma.split.o")):
+            r = self._run(GCC, "-c", asm, "-o", obj, cwd=str(d))
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+        outs = {}
+        for obj, exe in (("fma.fma.o", "t_fma"), ("fma.split.o", "t_split")):
+            r = self._run(GCC, "-o", exe, "t.c", obj, cwd=str(d))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            outs[exe] = self._run(f"./{exe}", cwd=str(d)).stdout.strip()
+
+        # fused gives ~1.11e-16; two roundings give exactly 0
+        self.assertNotEqual(float(outs["t_fma"]), 0.0,
+                            "FMA did not produce a distinct value; test is vacuous")
+        self.assertEqual(float(outs["t_split"]), 0.0,
+                         "split result should be the two-rounding value 0")
+
+
+@unittest.skipIf(shutil.which("gfortran") is None, "gfortran not available")
+class TestNativeGfortranPath(unittest.TestCase):
+    """End-to-end with the real gfortran front-end (not a cross compiler)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_fortran_compile_compare_normalize_assemble(self):
+        from f77port import cli
+        d = self.dir
+        (d / "sax.f").write_text(
+            "      SUBROUTINE SAXPY(N, S, X, A)\n"
+            "      INTEGER N, I\n"
+            "      DOUBLE PRECISION S, X(*), A(*)\n"
+            "      DO 10 I = 1, N\n"
+            "        A(I) = A(I) + X(I)*S\n"
+            "   10 CONTINUE\n"
+            "      RETURN\n"
+            "      END\n")
+        sparc = pathlib.Path(__file__).parent / "fixtures" / "sample.sparc.s"
+        out_asm = d / "sax.x86.s"
+        norm = d / "sax.f77port.s"
+        obj = d / "sax.f77port.o"
+        import os
+        old = os.getcwd()
+        os.chdir(d)
+        try:
+            import io
+            from contextlib import redirect_stdout, redirect_stderr
+            buf, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(err):
+                code = cli.main(["pair", "sax.f", str(sparc),
+                                 "--sun=-g -O -KPIC -DSYSV",
+                                 "--out-normalized", str(norm),
+                                 "--compile", "--no-prompt"])
+        finally:
+            os.chdir(old)
+        self.assertEqual(code, 0, buf.getvalue() + err.getvalue())
+        self.assertIn("ratio check", buf.getvalue())
+        text = norm.read_text()
+        self.assertIn("stmxcsr", text)
+        self.assertTrue(obj.is_file(), "object not produced")
+        nm = self._run("nm", str(obj))
+        self.assertIn("T saxpy_", nm.stdout)
+
+    def _run(self, *cmd):
+        return subprocess.run(cmd, capture_output=True, text=True)
