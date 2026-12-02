@@ -115,8 +115,8 @@ class TestAnalyze(unittest.TestCase):
             sets.analyze(self.dir, "myTest")
         msg = str(cm.exception)
         self.assertIn("missing myTest.sparc.s", msg)
-        self.assertIn("f77 -g -O -S", msg)
-        self.assertIn("Solaris", msg)
+        self.assertIn("f77 -g -O -KPIC -DSYSV -xarch=v9 -S", msg)
+        self.assertIn("Solaris 9", msg)
 
     def test_missing_both_x86_forms_errors(self):
         (self.dir / "myTest.sparc.s").write_text(SPARC_FIXTURE.read_text())

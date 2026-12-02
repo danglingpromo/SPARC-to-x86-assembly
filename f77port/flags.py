@@ -20,6 +20,34 @@ PASSTHROUGH_ARG = {
     "-I", "-L", "-l", "-D", "-U", "-R", "-o",
 }
 
+#: SPARC code-generation selectors.  They take ``=value`` on the command line
+#: (``-xarch=v9``), so they must be matched on the part before ``=``; matching
+#: whole tokens silently misses every real invocation.
+ARCH_FLAGS = {
+    "-xarch", "-xtarget", "-xchip", "-xcache", "-xregs", "-xtune",
+}
+
+#: The SPARC ISA the reference was compiled for, as named by ``-xarch=``.
+#: Solaris 9 on UltraSPARC v9 is normally built with ``-xarch=v9``; without it
+#: ``f77`` emits 32-bit code regardless of the hardware.
+ARCH_MODES = {
+    "v8": "v8",
+    "v8plus": "v8plus",
+    "v8plusa": "v8plus",
+    "v8plusb": "v8plus",
+    "v9": "v9",
+    "v9a": "v9",
+    "v9b": "v9",
+}
+
+#: Sun/Sun Studio runtime libraries with no Linux counterpart.
+SUN_LIBS = {
+    "-lF77", "-lU77", "-lsunmath", "-lsunimath", "-lsunperf", "-lmvec",
+    "-lsocket", "-lnsl", "-lgen", "-lfast", "-lmalloc",
+    # Sun Studio 10+ links these by default; there is no glibc equivalent.
+    "-lfsu", "-lfui", "-lmopt", "-lsunperf_hpc",
+}
+
 #: The baseline audit flag set (numerics-first, matches SPARC -g -O).
 AUDIT_FLAGS = [
     "-O1",
@@ -51,6 +79,9 @@ class FlagTranslation:
     gfortran_flags: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    #: Set when ``-xarch=`` named a SPARC ISA (e.g. ``v9`` from Solaris 9 on
+    #: UltraSPARC).  ``None`` when the flag list said nothing about it.
+    sparc_mode: str | None = None
 
     def render(self) -> str:
         return " ".join(self.gfortran_flags)
@@ -130,9 +161,36 @@ def translate(sun_flags: list[str], audit: bool = True) -> FlagTranslation:
                 "did NOT use it -> we do not emit -ffast-math")
             continue
         if tok in ("-xlibmil", "-xlibmieee", "-fns", "-misalign", "-dalign",
-                   "-xvector", "-xipo", "-xtarget", "-xarch", "-xchip", "-xcache",
-                   "-xregs", "-xia", "-xinterval", "-xprofile"):
+                   "-xvector", "-xipo", "-xia", "-xinterval"):
             res.warnings.append(f"{tok}: no gfortran equivalent; ignored (SPARC-only)")
+            continue
+        # SPARC ISA / machine selectors: these take "=value", so match on base.
+        # -xarch=v9 is what makes Solaris 9 emit 64-bit UltraSPARC code; it is
+        # the only trustworthy statement of the reference's word size.
+        if base in ARCH_FLAGS:
+            if base == "-xarch" and val:
+                mode = ARCH_MODES.get(val.lower())
+                if mode is not None:
+                    res.sparc_mode = mode
+                    res.warnings.append(
+                        f"{base}={val}: SPARC ISA selector; dropped "
+                        f"(recorded sparc_mode={mode})")
+                else:
+                    res.warnings.append(
+                        f"{base}={val}: unknown SPARC ISA; dropped "
+                        f"(set sparc_mode yourself)")
+            elif val:
+                res.warnings.append(
+                    f"{base}={val}: SPARC machine selector; dropped (no x86 "
+                    f"equivalent)")
+            else:
+                res.warnings.append(
+                    f"{base}: SPARC machine selector; dropped (no x86 equivalent)")
+            continue
+        if base == "-xprofile":
+            res.warnings.append(
+                f"{base}{'=' + val if val else ''}: Sun PGO profiles; dropped "
+                f"(use -fprofile-generate/-fprofile-use)")
             continue
         if tok.startswith("-xcheck"):
             flags.append("-fcheck=all")
@@ -148,8 +206,7 @@ def translate(sun_flags: list[str], audit: bool = True) -> FlagTranslation:
             flags.append(tok)
             continue
         if tok.startswith("-l") or tok.startswith("-L"):
-            if tok in ("-lF77", "-lU77", "-lsunmath", "-lsunimath", "-lsunperf",
-                       "-lmvec", "-lsocket", "-lnsl", "-lgen", "-lfast", "-lmalloc"):
+            if tok in SUN_LIBS:
                 res.warnings.append(
                     f"{tok}: Sun-only library; dropped (see docs/MANUAL.md §5.2)")
                 continue

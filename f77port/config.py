@@ -26,11 +26,32 @@ import os
 import pathlib
 import sys
 
+from . import flags as flags_mod
+
 CONFIG_NAME = ".f77port.json"
 ENV_VAR = "F77PORT_SUN_FLAGS"
 
 #: Known Sun WorkShop / Forte compiler presets.
 PRESETS = {
+    # Solaris 9 on UltraSPARC.  -xarch=v9 is what makes f77 emit 64-bit code;
+    # without it the compiler targets 32-bit SPARC even on a v9 CPU.
+    "solaris9": {
+        "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV", "-xarch=v9"],
+        "note": "Solaris 9 / UltraSPARC v9, Sun WorkShop f77 (64-bit)",
+    },
+    "solaris9-nopic": {
+        "sun_flags": ["-g", "-O", "-DSYSV", "-xarch=v9"],
+        "note": "Solaris 9 / UltraSPARC v9, static build",
+    },
+    "solaris9-debug": {
+        "sun_flags": ["-g", "-O0", "-DSYSV", "-xarch=v9"],
+        "note": "Solaris 9 / UltraSPARC v9, unoptimised",
+    },
+    "solaris9-32": {
+        "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV", "-xarch=v8plus"],
+        "note": "Solaris 9, 32-bit user code on the v9 kernel",
+    },
+    # SC4.2 predates Solaris 9; kept for builds carried forward unchanged.
     "sc42": {
         "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV"],
         "note": "Sun WorkShop f77 SC4.2, default production build",
@@ -45,9 +66,12 @@ PRESETS = {
     },
 }
 
+#: The newest preset; what an unknown user is pointed at.
+DEFAULT_PRESET = "solaris9"
+
 SPARC_MODES = ("v8", "v8plus", "v9")
 MINIMAL_CONFIG = {
-    "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV"],
+    "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV", "-xarch=v9"],
     "sparc_mode": "v9",
     "sparc_bits": 64,
     "compiler": "gfortran",
@@ -162,7 +186,9 @@ def _interactive_prompt(default_flags: list[str]) -> tuple[dict, list[str]]:
         print("  please enter at least one flag, or a preset name", file=sys.stderr)
 
     while True:
-        raw = input("SPARC target mode [v9] (v8 / v8plus / v9): ").strip() or "v9"
+        hint = flags_mod.translate(flags).sparc_mode or "v9"
+        raw = input(f"SPARC target mode [{hint}] "
+                    f"({' / '.join(SPARC_MODES)}): ").strip() or hint
         if raw in SPARC_MODES:
             mode = raw
             break
@@ -177,6 +203,22 @@ def _interactive_prompt(default_flags: list[str]) -> tuple[dict, list[str]]:
         "extra_compiler_flags": [],
     }
     return cfg, flags
+
+
+def _with_arch_mode(cfg: dict, flags: list[str]) -> dict:
+    """Let ``-xarch=`` in *flags* set ``sparc_mode`` when the user did not.
+
+    ``-xarch=v9`` is the flag that makes Solaris 9 emit 64-bit UltraSPARC code,
+    so it is better evidence of the reference's word size than a default.  An
+    explicit ``sparc_mode`` in the config still wins.
+    """
+    if "sparc_mode" in cfg:
+        return cfg
+    mode = flags_mod.translate(flags).sparc_mode
+    if mode is not None:
+        cfg = dict(cfg)
+        cfg["sparc_mode"] = mode
+    return cfg
 
 
 def resolve(explicit_flags: list[str] | None = None,
@@ -211,14 +253,14 @@ def resolve(explicit_flags: list[str] | None = None,
     if explicit_flags:
         cfg = dict(MINIMAL_CONFIG)
         cfg["sun_flags"] = list(explicit_flags)
-        return validate(cfg), "command line"
+        return validate(_with_arch_mode(cfg, explicit_flags)), "command line"
 
     # 2. environment
     env = os.environ.get(ENV_VAR)
     if env:
         cfg = dict(MINIMAL_CONFIG)
         cfg["sun_flags"] = _split_flags(env)
-        return validate(cfg), f"${ENV_VAR}"
+        return validate(_with_arch_mode(cfg, cfg["sun_flags"])), f"${ENV_VAR}"
 
     # 3. config file
     path = find_config(cwd)
@@ -229,10 +271,10 @@ def resolve(explicit_flags: list[str] | None = None,
     if not interactive:
         raise ConfigError(
             "no Sun f77 flags configured and stdin is not a terminal.\n"
-            f"  Pass --sun=\"-g -O -KPIC -DSYSV\"\n"
+            f"  Pass --sun=\"-g -O -KPIC -DSYSV -xarch=v9\"\n"
             f"  or set ${ENV_VAR}\n"
             f"  or run 'f77port init' to create {CONFIG_NAME}\n"
-            f"  or use --preset sc42")
+            f"  or use --preset {DEFAULT_PRESET}")
 
     cfg, _ = _interactive_prompt(MINIMAL_CONFIG["sun_flags"])
     cfg = validate(cfg)
