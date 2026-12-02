@@ -501,6 +501,23 @@ class NormalizeResult:
     shims: ShimResult | None = None
     verify: VerifyResult | None = None
     unsupported: str | None = None
+    notes: list[str] = field(default_factory=list)
+
+
+def already_guarded(lines: list[Line]) -> bool:
+    """True if this listing already carries an MXCSR guard.
+
+    Twice-normalizing used to nest a second guard inside the first: the
+    prologue got two ``stmxcsr``/``ldmxcsr`` pairs and two 16-byte frame
+    reservations.  The verify gate did not catch it because it checks that a
+    guard *exists*, not that it exists once.  Detecting the marker keeps
+    ``normalize`` idempotent, which matters because callers reasonably re-run
+    it over their own output.
+    """
+    for ln in lines:
+        if ln.kind is Kind.INSTR and ln.mnemonic == "stmxcsr":
+            return True
+    return False
 
 
 def normalize(x86_text: str, *, expand_fmas: bool = True,
@@ -509,6 +526,11 @@ def normalize(x86_text: str, *, expand_fmas: bool = True,
     """Apply all requested transformations to an x86-64 AT&T assembly listing."""
     lines = asmparse.parse(x86_text, X86)
     res = NormalizeResult(text=x86_text)
+
+    # Re-running over already-normalized output must not stack a second guard.
+    if add_guard and already_guarded(lines):
+        add_guard = False
+        res.notes.append("already guarded: MXCSR guard not inserted again")
 
     try:
         work: list[str]

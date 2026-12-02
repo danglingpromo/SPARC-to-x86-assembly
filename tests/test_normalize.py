@@ -123,6 +123,30 @@ class TestGuard(unittest.TestCase):
         # must NOT set FTZ/DAZ (the old bug)
         self.assertNotIn("orl\t$0x8040, %eax", res.text)
 
+    def test_normalize_is_idempotent(self):
+        """Re-normalizing must not stack a second MXCSR guard.
+
+        Callers reasonably run normalize over their own output; nesting a
+        second stmxcsr/ldmxcsr pair and a second 16-byte frame reservation
+        still passed the old verify gate, which only checked presence.
+        """
+        src = (FIX / "sample.x86.s").read_text()
+        once = normalize.normalize(src, expand_fmas=False)
+        twice = normalize.normalize(once.text, expand_fmas=False)
+        self.assertEqual(once.text, twice.text,
+                         "second pass changed the listing")
+        self.assertEqual(twice.text.count("stmxcsr"), 1,
+                         "guard duplicated on second pass")
+        self.assertTrue(any("already guarded" in n for n in twice.notes),
+                        f"no idempotency note: {twice.notes}")
+
+    def test_unguarded_input_still_gets_a_guard(self):
+        """The idempotency check must not skip genuinely unguarded input."""
+        src = (FIX / "sample.x86.s").read_text()
+        self.assertNotIn("stmxcsr", src)
+        res = normalize.normalize(src, expand_fmas=False)
+        self.assertIn("stmxcsr", res.text)
+
     def test_guard_mask_arithmetic(self):
         """Verify the mask constant really clears the right bits."""
         import f77port.normalize as N
