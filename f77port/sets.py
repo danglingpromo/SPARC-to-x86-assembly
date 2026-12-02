@@ -344,8 +344,10 @@ def render(res: AnalysisResult) -> str:
 
     out.append(f"VERDICT: {res.verdict}")
     if res.ok:
-        out.append("  arithmetic should match the SPARC reference bit for bit;")
-        out.append("  only transcendental (libm) results may differ, by a few ulp.")
+        out.append("  operation mix matches the SPARC reference and the normalized")
+        out.append("  assembly passed verification, so the arithmetic should round")
+        out.append("  identically. Only transcendental (libm) calls may differ, by a")
+        out.append("  few ulp -- those are library calls this tool does not rewrite.")
     else:
         out.append("  do not splice the object yet -- resolve the problems above.")
     return "\n".join(out)

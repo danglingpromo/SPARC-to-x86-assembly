@@ -67,8 +67,14 @@ Steps, in order:
 
 ## 2. Reading the output
 
-`PASS` means: same FP operations, same order, no FMA/x87/packed, arithmetic
-bit-identical to the reference. Only transcendental calls may differ.
+`PASS` means: same FP operations in the same proportion, no FMA/x87/packed, and
+the normalized output passed its verify gate. Only transcendental calls may differ.
+
+It does **not** mean the two builds were run and produced the same numbers. The
+tool compares assembly text and never executes it. What makes bit-identity likely
+is the combination of the audit flag set (which removes every mechanism that can
+change rounding) and `normalize` (which splits FMA and forces the MXCSR). See
+"Validation against real SPARC" in the README for the evidence behind that.
 
 | Report line | Meaning | Agent action |
 |---|---|---|
@@ -83,6 +89,28 @@ bit-identical to the reference. Only transcendental calls may differ.
 
 The **dominant loop body** section repeats the ratio check inside the hottest loop,
 so full unrolling cannot hide a mismatch in absolute counts.
+
+Loop bodies are sliced from the backward branch back to its target label, and —
+on SPARC only — **include the branch delay slot**. SPARC executes the instruction
+after a branch whether or not it is taken, and compilers put real work there:
+
+```sparc
+.L2:
+        fmuld   %f8, %f12, %f8
+        addcc   %g1, -1, %g1
+        bne,pt  %icc, .L2
+         faddd  %f8, %f10, %f8     <- delay slot, executes every iteration
+```
+
+x86 has no delay slot, so a body ends at the branch. If the two sides disagree
+only in the loop-body section while the whole-file check passes, check whether one
+side's compiler moved work into or out of that position before concluding the
+source differs.
+
+One caveat on reading `class <x> share differs`: a low deviation at loop level is
+evidence the **operation mix** matches, not that results match. The comparator
+counts operations; it never runs the code. Two builds can agree on every count and
+still return different numbers if the operations are ordered differently.
 
 ---
 

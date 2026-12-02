@@ -148,7 +148,11 @@ class TestAnalyze(unittest.TestCase):
         self.assertIn("set 'myTest'", text)
         self.assertIn("VERDICT: PASS", text)
         self.assertIn("myTest.new.x86.s", text)
-        self.assertIn("bit for bit", text)
+        # The verdict must state what was checked: operation mix + verify gate.
+        # It must not claim the builds were run and compared, which they are not.
+        self.assertIn("operation mix matches", text)
+        self.assertIn("passed verification", text)
+        self.assertIn("transcendental", text)
 
     def test_render_fail_advises_not_to_splice(self):
         (self.dir / "myTest.sparc.s").write_text(SPARC_FIXTURE.read_text())
