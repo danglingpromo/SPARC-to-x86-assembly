@@ -221,3 +221,68 @@ class TestAnalyzeCli(unittest.TestCase):
             "--sun=-g -O", "--no-prompt", "--dry-run"])
         self.assertEqual(code, 0, out)
         self.assertEqual(list(self.dir.glob("*.new.x86.*")), [])
+
+
+class TestExitCodes(unittest.TestCase):
+    """Pin the exit codes the README documents, so docs and code cannot drift."""
+
+    FIX = pathlib.Path(__file__).parent / "fixtures"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+        (self.dir / "ok.sparc.s").write_text(SPARC_FIXTURE.read_text())
+        (self.dir / "ok.x86.s").write_text(X86_FIXTURE.read_text())
+        (self.dir / "bad.sparc.s").write_text(SPARC_FIXTURE.read_text())
+        (self.dir / "bad.x86.s").write_text(
+            (self.FIX / "leaky.x86.s").read_text())
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _cli(self, argv):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from f77port import cli
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = cli.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_analyze_pass_is_0(self):
+        code, _, _ = self._cli(["analyze", str(self.dir), "ok",
+                               "--sun=-g -O", "--no-prompt", "--dry-run"])
+        self.assertEqual(code, 0)
+
+    def test_analyze_fail_is_2(self):
+        code, out, _ = self._cli(["analyze", str(self.dir), "bad",
+                                 "--sun=-g -O", "--no-prompt", "--dry-run"])
+        self.assertEqual(code, 2)
+        self.assertIn("VERDICT: FAIL", out)
+
+    def test_analyze_missing_set_is_2(self):
+        code, _, _ = self._cli(["analyze", str(self.dir), "ghost",
+                               "--sun=-g -O", "--no-prompt"])
+        self.assertEqual(code, 2)
+
+    def test_analyze_missing_flags_is_5(self):
+        # no --sun, no env, no config, not a tty
+        import os
+        os.environ.pop("F77PORT_SUN_FLAGS", None)
+        code, _, err = self._cli(["analyze", str(self.dir), "ok", "--no-prompt"])
+        self.assertEqual(code, 5)
+        self.assertIn("configuration error", err)
+
+    def test_normalize_unsupported_is_3(self):
+        p = self.dir / "unsup.s"
+        p.write_text("\tf:\n\tvfnmadd231sd\t%xmm0, %xmm1, %xmm2\n")
+        code, _, _ = self._cli(["normalize", str(p), "--no-guard"])
+        self.assertEqual(code, 3)
+
+    def test_normalize_gate_refusal_is_4(self):
+        code, _, err = self._cli(["normalize", str(self.FIX / "leaky.x86.s")])
+        self.assertEqual(code, 4)
+        self.assertIn("NOT written", err)
