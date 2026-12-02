@@ -1,82 +1,105 @@
-# f77-to-gfortran
+# SPARC-to-x86-assembly
 
-**Porting complex Fortran + C software from UltraSPARC v9 / Solaris (Sun WorkShop
-`f77`, SC4.2) to modern x86-64 Linux (`gfortran` + `gcc`, RHEL 8 class).**
+Make a SPARC (Sun WorkShop `f77`) build produce the same floating-point results on
+x86-64. Takes a SPARC `.s` file as the reference, compares an x86 build against it,
+and rewrites the x86 assembly so it rounds identically.
 
-This repo is both a **technical guide** and an **offline toolchain** that helps you
-find and fix the Fortran files whose floating-point results drift when the code
-moves from SPARC to x86.
+**Hard constraint:** the SPARC `.s` is an *input*. It cannot be produced on the
+target machine (no SPARC compiler). If it is missing, the tool tells you the `f77`
+command to run on the Solaris box and stops.
 
-## Start here
+---
 
-| Doc | What it covers |
-|---|---|
-| [`docs/FLOATING_POINT.md`](docs/FLOATING_POINT.md) | the numerics contract: what must be bit-identical, what may drift, and why |
-| [`docs/ASM_WORKFLOW.md`](docs/ASM_WORKFLOW.md) | how to run the tools on one file at a time, and how to splice the result into the real build |
-| [`PORTING_GUIDE.md`](PORTING_GUIDE.md) | the full phased porting playbook |
-| [`FLAG_MAPPING.md`](FLAG_MAPPING.md) | Sun `f77`/`cc` → `gfortran`/`gcc` flag tables |
-| [`ABI_AND_LINKAGE.md`](ABI_AND_LINKAGE.md) | name mangling, calling conventions, hidden char-length args, type sizes |
-| [`SOLARIS_TRAPS.md`](SOLARIS_TRAPS.md) | 25 numbered Solaris/SPARC traps with detection greps and fixes |
-| [`CHECKLISTS.md`](CHECKLISTS.md) | phase-by-phase acceptance criteria |
-| [`PLAN.md`](PLAN.md) | the 16-step plan this toolchain implements |
-
-## The toolchain (`f77port`)
-
-Pure Python 3, **standard library only**, no network, no SPARC machine required.
-It reads a SPARC `f77 -S` listing as the reference and an x86-64 `gfortran -S`
-listing as the candidate.
+## Quick start
 
 ```sh
-# Translate the original build flags
-python3 -m f77port flags --sun="-g -O -KPIC -DSYSV"
-
-# Compare a SPARC reference against an x86 listing
-python3 -m f77port compare foo.sparc.s foo.x86.s
-
-# Rewrite an x86 listing so it reproduces SPARC rounding
-python3 -m f77port normalize foo.x86.s -o foo.f77port.s
-
-# All of the above for one file (compile foo.f, compare, normalize, assemble)
-python3 -m f77port pair foo.f foo.sparc.s --compile
-
-# Set-based: analyze ./cases/myTest.{sparc,x86}.{f,F,s} and write myTest.new.x86.s
-python3 -m f77port analyze ./cases myTest --compile
+python3 -m venv .venv && .venv/bin/pip install -e .
 ```
 
-What `normalize` does:
+Set-based, one command:
 
-* splits fused multiply-add instructions back into separate `mul`+`add` (SPARC had no FMA),
-* inserts an MXCSR guard (round-to-nearest, no flush-to-zero, restored on return),
-* optionally routes transcendentals through `shims/sun_libm_shim.c`,
-* **refuses to write output** if any variance op survives (it never guesses).
-
-What `compare` reports:
-
-* per-class FP operation counts (SPARC vs x86),
-* the inferred unroll factor,
-* an unroll-invariant ratio check,
-* a hard "variance leak" check (FMA / x87 / packed / inline-transcendental must be absent on x86),
-* the same analysis restricted to the dominant loop body.
-
-## Layout
-
+```sh
+f77port analyze ./cases myTest --compile
 ```
-f77port/          the tool (flags, asmparse, opclass, compare, normalize, cli)
-shims/            sun_libm_shim.c - transcendental wrappers + Makefile
-tests/            unittest suite (stdlib) + synthetic SPARC/x86 fixtures
-docs/             FLOATING_POINT.md, ASM_WORKFLOW.md
+
+Inputs in `./cases` (any subset; **`myTest.sparc.s` required**):
+
+| File | Role |
+|---|---|
+| `myTest.sparc.s` | **required** — SPARC reference (`f77 -g -O -S`) |
+| `myTest.x86.f` / `.x86.F` | compiled here if `myTest.x86.s` is absent |
+| `myTest.x86.s` | used as-is if present; never overwritten |
+| `myTest.sparc.f` / `.sparc.F` | informational only |
+
+Outputs (new files only; existing files are never modified):
+
+| File | When |
+|---|---|
+| `myTest.new.x86.s` | normalized assembly, on PASS |
+| `myTest.new.x86.o` | with `--compile` |
+
+## Exit codes
+
+`analyze` returns only 0, 2 or 5. Codes 3 and 4 come from `normalize`/`pair`.
+
+| Code | Meaning | Agent action |
+|---|---|---|
+| 0 | PASS | splice `*.new.x86.o` into the build |
+| 2 | FAIL (ratios/leaks), unsupported op, or file/set not found | read the `-- problems --` block |
+| 3 | `normalize`/`pair`: unsupported instruction (no guess made) | compile with audit flags instead |
+| 4 | `normalize`/`pair`: verification gate refused to write | do not use any output |
+| 5 | configuration error (Sun flags unknown) | run `f77port init` |
+
+## Rules for an agent
+
+1. **Never invent the Sun flags.** Use `f77port init --preset sc42` (or
+   `--sun="-g -O -KPIC -DSYSV"`), then let every command read `.f77port.json`.
+2. **Trust the verdict.** `PASS` = arithmetic is bit-identical to the reference;
+   only `exp/log/sin/pow` may differ by a few ulp. `FAIL` = do not splice.
+3. **Never edit a `.sparc.s`.** It is the ground truth.
+4. **Only write `*.new.x86.*`.** Never overwrite `.x86.s`, `.x86.f` or `.sparc.s`.
+5. **Commit per concern** and keep the test suite green (see below).
+
+## Other commands
+
+```sh
+f77port flags --sun="-g -O -KPIC -DSYSV"    # sun flags -> gfortran audit flags
+f77port compare a.sparc.s b.x86.s --strict  # ratios, leaks, loop body
+f77port normalize b.x86.s -o b.new.x86.s    # rewrite one listing
+f77port pair foo.f foo.sparc.s --compile    # single file end to end
+f77port doctor                              # is this machine ready?
+f77port explain                             # what a report means
 ```
+
+## What normalization does
+
+| Transformation | Reason |
+|---|---|
+| `vfmadd*` → `mul` + `add` | SPARC has no FMA; the reference rounded twice per `a*b+c` |
+| MXCSR guard (frame- and leaf-relative slots) | force round-to-nearest, clear FTZ/DAZ, restore on return |
+| verify gate | aborts on any surviving FMA / x87 / packed op |
+
+## Why the audit flags matter
+
+`+ - * / SQRT` must be bit-identical; only transcendentals may drift. The mapped
+flag set removes all four causes of divergence: FMA contraction, 80-bit x87,
+vector reassociation, FTZ. See [`docs/FLOATING_POINT.md`](docs/FLOATING_POINT.md).
 
 ## Tests
 
 ```sh
-python3 -m unittest discover -s tests -t .
+.venv/bin/python -m unittest discover -s tests -t .
 ```
 
-## Scope
+113 tests. Runtime tests compile, assemble and **execute** the normalized code;
+`tests/test_high_loop_drift.py` asserts the normalized build is bit-identical to a
+two-rounding reference over 10,000 iterations.
 
-* Fortran 77 (plus Sun extensions compiled in F77 mode) and C, mixed linking.
-* Target: x86-64 RHEL 8 class systems, `gfortran`/`gcc` 8.5 or newer.
-* Non-goals: rewriting application logic, 32-bit targets, and a full SPARC p-code →
-  x86 binary translator (a research project that is not needed to solve the numeric
-  equivalence problem; see `PLAN.md`).
+## Docs
+
+| File | Purpose |
+|---|---|
+| [`docs/MANUAL.md`](docs/MANUAL.md) | workflow, exit codes, source porting, flags, numerics, Fortran/C boundary |
+| [`docs/ASM_WORKFLOW.md`](docs/ASM_WORKFLOW.md) | command reference, report interpretation, build splicing |
+| [`docs/FLOATING_POINT.md`](docs/FLOATING_POINT.md) | numerics contract, measured drift |
+| [`docs/FLOATING_POINT.md`](docs/FLOATING_POINT.md) | numerics contract, measured drift |
