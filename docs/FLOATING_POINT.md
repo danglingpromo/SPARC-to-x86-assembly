@@ -42,8 +42,9 @@ set), and `f77port normalize` splits any surviving `vfmadd*` back into `mul`+`ad
 If code is built `-m32`, or uses `long double` / `REAL*16`, or anyone passes
 `-mfpmath=387`, intermediates are 80-bit and round differently. The SPARC reference
 never had 80-bit doubles (only binary128 for `REAL*16`, which is a *different*
-format again — see SOLARIS_TRAPS T-07). Fix: `-mfpmath=sse`, audit for
-`long double`/`REAL*16`, and `f77port compare` flags any x87 mnemonic.
+format again — see [`MANUAL.md` §7.3](MANUAL.md#73-real16--long-double)). Fix:
+`-mfpmath=sse`, audit for `long double`/`REAL*16`, and `f77port compare` flags
+any x87 mnemonic.
 
 ### 2.3 Vectorisation / reassociation
 
@@ -83,9 +84,10 @@ iterative solver that is the dominant residual. Options, in order of effort:
 
 Same size, **different format** — values do not round-trip, and constants/arrays on
 disk will be wrong. There is no flag that makes gfortran produce binary128. Audit
-every `REAL*16`, `long double`, `_Q_*`, and `COMPLEX*32`; see SOLARIS_TRAPS T-07 for
-the decision tree (usually: change to `DOUBLE PRECISION`, or go through
-`libquadmath`/`__float128` shims if binary128 range is genuinely required).
+every `REAL*16`, `long double`, `_Q_*`, and `COMPLEX*32`; see [`MANUAL.md`
+§7.3](MANUAL.md#73-real16--long-double) for the decision tree (usually: change to
+`DOUBLE PRECISION`, or go through `libquadmath`/`__float128` shims if binary128
+range is genuinely required).
 
 Likewise, `-fdefault-real-8` / `-fdefault-integer-8` change **all** default
 `REAL`/`INTEGER` widths. Only use them if the original build used `-r8`/`-i8`
@@ -109,7 +111,8 @@ only after the golden comparison passes, and re-verify it.
 
 `-fno-automatic -finit-local-zero` are not numerics flags, but they matter just as
 much: Sun `f77` made locals static and zero-filled, gfortran does not by default.
-Uninitialised locals look exactly like floating-point drift (SOLARIS_TRAPS T-02).
+Uninitialised locals look exactly like floating-point drift ([`MANUAL.md`
+§9](MANUAL.md#9-unexplained-delta)).
 
 ---
 
@@ -121,7 +124,7 @@ Uninitialised locals look exactly like floating-point drift (SOLARIS_TRAPS T-02)
 | ulp-level, only where `exp/log/sin/pow/` `**` appear | libm kernel | shim or tolerance |
 | large, only in specific files | different computation / `#ifdef` | ratio check on that file |
 | grows with iterations, chaotic | amplification of any of the above | first divergent iteration |
-| anything at `REAL*16`/`long double` sites | binary128 vs 80-bit | SOLARIS_TRAPS T-07 |
+| anything at `REAL*16`/`long double` sites | binary128 vs 80-bit | [`MANUAL.md` §7.3](MANUAL.md#73-real16--long-double) |
 | identical at `-O0` but differs at `-O1` | UB / uninitialised / aliasing | `-fcheck=all`, valgrind |
 ---
 

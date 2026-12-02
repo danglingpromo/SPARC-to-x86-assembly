@@ -99,5 +99,7 @@ two-rounding reference over 10,000 iterations.
 
 | File | Purpose |
 |---|---|
+| [`docs/MANUAL.md`](docs/MANUAL.md) | workflow, exit codes, source porting, flags, numerics, Fortran/C boundary |
 | [`docs/ASM_WORKFLOW.md`](docs/ASM_WORKFLOW.md) | command reference, report interpretation, build splicing |
+| [`docs/FLOATING_POINT.md`](docs/FLOATING_POINT.md) | numerics contract, measured drift |
 | [`docs/FLOATING_POINT.md`](docs/FLOATING_POINT.md) | numerics contract, measured drift |

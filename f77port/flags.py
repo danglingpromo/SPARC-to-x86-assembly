@@ -150,7 +150,8 @@ def translate(sun_flags: list[str], audit: bool = True) -> FlagTranslation:
         if tok.startswith("-l") or tok.startswith("-L"):
             if tok in ("-lF77", "-lU77", "-lsunmath", "-lsunimath", "-lsunperf",
                        "-lmvec", "-lsocket", "-lnsl", "-lgen", "-lfast", "-lmalloc"):
-                res.warnings.append(f"{tok}: Sun-only library; dropped (see SOLARIS_TRAPS T-11)")
+                res.warnings.append(
+                    f"{tok}: Sun-only library; dropped (see docs/MANUAL.md §5.2)")
                 continue
             flags.append(tok)
             continue
