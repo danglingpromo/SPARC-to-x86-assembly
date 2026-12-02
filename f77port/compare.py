@@ -78,10 +78,38 @@ def _label_index(lines: list[Line]) -> dict[str, int]:
     return idx
 
 
+def _delay_slot_end(lines: list[Line], branch_index: int,
+                    dialect: str) -> int:
+    """Index of the last instruction that executes as part of a loop iteration.
+
+    SPARC has *branch delay slots*: the instruction after a branch executes
+    whether or not the branch is taken, so a loop body ends one instruction
+    past the branch, not at it.  Slicing at the branch silently drops that
+    instruction, and gfortran puts real work there -- commonly the final
+    ``faddd`` of a reduction.  That made a correct loop look like it had one
+    fewer FP op than x86's, reported as "different computation".
+
+    x86 has no delay slot, so this is a no-op there.
+    """
+    if dialect != SPARC:
+        return branch_index
+    j = branch_index + 1
+    while j < len(lines):
+        if lines[j].kind is Kind.INSTR:
+            return j
+        # A label or directive here means the branch was not directly
+        # followed by an instruction; do not invent one.
+        if lines[j].kind is Kind.LABEL:
+            return branch_index
+        j += 1
+    return branch_index
+
+
 def loop_bodies(lines: list[Line], dialect: str) -> list[LoopBody]:
     """Find backward branches and return the enclosing bodies.
 
-    A body is the slice ``[label_target_index, branch_index]`` inclusive.
+    A body is the slice ``[label_target_index, last_index]`` inclusive, where
+    ``last_index`` accounts for a SPARC branch delay slot.
     """
     labels = _label_index(lines)
     bodies: list[LoopBody] = []
@@ -99,11 +127,12 @@ def loop_bodies(lines: list[Line], dialect: str) -> list[LoopBody]:
         start = labels[target]
         if start >= i:
             continue  # not a backward branch
-        body = lines[start:i + 1]
+        end = _delay_slot_end(lines, i, dialect)
+        body = lines[start:end + 1]
         h = histogram(body, dialect)
         if h.total_fp == 0:
             continue
-        bodies.append(LoopBody(start, i, body, h.total_fp))
+        bodies.append(LoopBody(start, end, body, h.total_fp))
     return bodies
 
 

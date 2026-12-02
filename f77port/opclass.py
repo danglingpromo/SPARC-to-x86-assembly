@@ -199,9 +199,17 @@ def classify_x86(mnemonic: str, operands: list[str]) -> OpClass:
                 if suf in ("ps", "pd"):
                     return OpClass.PACKED
                 return cls
+    # int<->fp conversions.  AT&T appends an operand-size suffix to the source
+    # operand: q (64-bit), l (32-bit), w (16-bit).  gfortran emits the l form
+    # whenever the value fits in %eax, which is most loops that convert a
+    # loop counter -- so enumerate the stem, not every suffix combination.
+    # Missing 'cvtsi2sdl' previously made x86 look like it had 0 fcvt against
+    # SPARC's 1 fitod, which read as "different computation" in the report.
     if core in ("cvtsi2ss", "cvtsi2sd", "cvttss2si", "cvttsd2si",
-                "cvtss2sd", "cvtsd2ss", "cvtss2si", "cvtsd2si",
-                "cvtsi2ssq", "cvtsi2sdq", "cvttsd2siq", "cvtss2sdq"):
+                "cvtss2sd", "cvtsd2ss", "cvtss2si", "cvtsd2si"):
+        return OpClass.FCVT
+    if core.endswith(("q", "l", "w")) and core[:-1] in (
+            "cvtsi2ss", "cvtsi2sd", "cvttss2si", "cvttsd2si"):
         return OpClass.FCVT
     if core.endswith(("pd", "ps")) and core.startswith("cvt"):
         return OpClass.PACKED
