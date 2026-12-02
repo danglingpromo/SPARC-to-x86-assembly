@@ -1,0 +1,154 @@
+"""Dialect-tolerant assembly text parser for SPARC (Sun as) and x86-64 (GNU as AT&T).
+
+Produces a list of :class:`Line` objects.  The parser is intentionally forgiving:
+it preserves the original text so a normalizer can re-emit a file with only the
+lines it understands rewritten.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+import re
+
+SPARC = "sparc"
+X86 = "x86"
+
+#: SPARC register names (windowed int + float + special).
+_SPARC_REG = re.compile(
+    r"%(?:[goli][0-7]|fp|sp|o7|g0|pc|npc|y|f(?:[0-9]|[1-5][0-9]|6[0-2])|"
+    r"f(?:s|d)[0-9]+|fsr|icc|fcc[0-3]|tick|asi|pstate|tpc|tnpc)", re.I)
+
+_LABEL_RE = re.compile(r"^\s*([.$\w][\w.$]*)\s*:\s*(.*)$")
+
+
+class Kind(Enum):
+    BLANK = "blank"
+    COMMENT = "comment"
+    DIRECTIVE = "directive"
+    LABEL = "label"
+    INSTR = "instr"
+
+
+@dataclass
+class Line:
+    """One parsed assembly line."""
+
+    raw: str
+    kind: Kind
+    label: str = ""
+    mnemonic: str = ""
+    operands: list[str] = None  # type: ignore[assignment]
+    lineno: int = 0
+
+    def __post_init__(self) -> None:
+        if self.operands is None:
+            self.operands = []
+
+    @property
+    def text(self) -> str:
+        """Canonical ``mnemonic operands`` text (no label)."""
+        if not self.mnemonic:
+            return ""
+        if self.operands:
+            return f"{self.mnemonic} {', '.join(self.operands)}"
+        return self.mnemonic
+
+    def __repr__(self) -> str:  # pragma: no cover - debug aid
+        return f"Line({self.lineno}, {self.kind.value}, {self.text!r})"
+
+
+def _split_operands(s: str) -> list[str]:
+    """Split an AT&T / SPARC operand list on top-level commas."""
+    out, depth, cur = [], 0, []
+    for ch in s:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            out.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        out.append(tail)
+    return [o for o in out if o]
+
+
+def parse(text: str, dialect: str) -> list[Line]:
+    """Parse assembly ``text`` for the given ``dialect`` (SPARC or X86)."""
+    if dialect not in (SPARC, X86):
+        raise ValueError(f"unknown dialect {dialect!r}")
+    lines: list[Line] = []
+    for i, raw in enumerate(text.splitlines(), start=1):
+        lines.append(_parse_line(raw, dialect, i))
+    return lines
+
+
+def _parse_line(raw: str, dialect: str, lineno: int) -> Line:
+    stripped = raw.strip()
+
+    if not stripped:
+        return Line(raw, Kind.BLANK, lineno=lineno)
+
+    # Comments: SPARC uses '!', x86 uses '#'.
+    if stripped.startswith("!") or (dialect == X86 and stripped.startswith("#")):
+        return Line(raw, Kind.COMMENT, lineno=lineno)
+
+    # Labels may start with '.' (e.g. ".LL2:") -- check before directives.
+    m_label = _LABEL_RE.match(raw)
+    if m_label and not m_label.group(1).lower() in (
+            "section", "text", "data", "bss", "globl", "global", "type", "size",
+            "align", "p2align", "ascii", "asciz", "string", "byte", "word",
+            "long", "quad", "zero", "comm", "local", "file", "ident", "cfi_startproc"):
+        label, rest = m_label.group(1), m_label.group(2).strip()
+        if not rest:
+            return Line(raw, Kind.LABEL, label=label, lineno=lineno)
+        ln = _parse_instr(rest, dialect, lineno)
+        ln.raw, ln.label = raw, label
+        return ln
+
+    # Directives / sections.
+    if stripped.startswith("."):
+        return Line(raw, Kind.DIRECTIVE, mnemonic=stripped, lineno=lineno)
+
+    # Strip trailing comment for instruction parsing.
+    body = stripped
+    if dialect == SPARC and "!" in body:
+        body = body.split("!", 1)[0].strip()
+    if dialect == X86 and "#" in body:
+        body = body.split("#", 1)[0].strip()
+    # Tolerate '@' comments (ARM/other syntaxes leaking in).
+    if "@" in body and not body.lstrip().startswith("."):
+        cand = body.split("@", 1)[0].strip()
+        # only treat as a comment if the '@' is not part of an operand/symbol
+        if cand and ("@" not in cand):
+            body = cand
+
+    m = _LABEL_RE.match(body)
+    label = ""
+    if m:
+        label, body = m.group(1), m.group(2).strip()
+        if not body:
+            return Line(raw, Kind.LABEL, label=label, lineno=lineno)
+
+    ln = _parse_instr(body, dialect, lineno)
+    ln.raw = raw
+    if label:
+        ln.label = label
+    return ln
+
+
+def _parse_instr(body: str, dialect: str, lineno: int) -> Line:
+    parts = body.split(None, 1)
+    mnemonic = parts[0]
+    rest = parts[1] if len(parts) > 1 else ""
+    operands = _split_operands(rest)
+    return Line(body, Kind.INSTR, mnemonic=mnemonic.lower(), operands=operands,
+                lineno=lineno)
+
+
+def is_sparc_register(token: str) -> bool:
+    return bool(_SPARC_REG.search(token))

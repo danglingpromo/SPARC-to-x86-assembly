@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.o
+*.f77port.s
+*.x86.s
+!tests/fixtures/*.x86.s
