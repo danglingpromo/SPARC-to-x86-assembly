@@ -59,7 +59,6 @@ class TestDiscover(unittest.TestCase):
         f = sets.discover(self.dir, "t")
         self.assertEqual(f.out("s").name, "t.new.x86.s")
         self.assertEqual(f.out("o").name, "t.new.x86.o")
-        self.assertEqual(f.out("f").name, "t.new.x86.f")
 
     def test_missing_set_lists_patterns(self):
         with self.assertRaises(sets.SetError) as cm:
@@ -204,9 +203,11 @@ class TestAnalyzeCli(unittest.TestCase):
     def test_analyze_help_lists_suffixes(self):
         code, out, _ = self._cli(["analyze", "--help"])
         self.assertEqual(code, 0)
-        for token in ("sparc.f", "sparc.s", "x86.F", "new.x86.s", "new.x86.o",
-                      "new.x86.f"):
+        for token in ("sparc.f", "sparc.s", "x86.F", "x86.f",
+                      "new.x86.s", "new.x86.o"):
             self.assertIn(token, out)
+        # the tool does not write Fortran sources; do not advertise it
+        self.assertNotIn("new.x86.f", out)
 
     def test_analyze_missing_set(self):
         code, _, err = self._cli([

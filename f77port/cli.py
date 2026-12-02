@@ -707,7 +707,6 @@ files understood (any subset; NAME.sparc.s is mandatory):
 outputs:
   NAME.new.x86.s   normalized assembly (FMA split, MXCSR guard)
   NAME.new.x86.o   object, with --compile
-  NAME.new.x86.f   only if an agent edits the Fortran source
 """,
         formatter_class=_Formatter)
     sp.add_argument("directory", metavar="DIR",

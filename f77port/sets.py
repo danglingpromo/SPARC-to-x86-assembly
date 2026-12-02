@@ -14,7 +14,6 @@ versions with the suffix ``.new.x86.*`` so originals are never destroyed::
 
     <name>.new.x86.s   normalized assembly (always written on success)
     <name>.new.x86.o   assembled object (with --compile)
-    <name>.new.x86.f   corrected Fortran source (only if the agent edits source)
 
 The SPARC assembly cannot be synthesised here -- there is no SPARC compiler on the
 target -- so a missing ``<name>.sparc.s`` is a hard error that names the command to

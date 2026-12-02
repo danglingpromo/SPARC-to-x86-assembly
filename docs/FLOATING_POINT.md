@@ -15,7 +15,7 @@ Everything the tool does exists to satisfy this one-page contract.
 | comparisons, `ABS`, `MIN`, `MAX`, sign ops | bit-identical |
 
 If the first four rows are bit-identical and only the transcendental row drifts,
-the program's results will agree to better than 1e-6 by a wide margin.
+the program's results agree to better than 1e-6 by a wide margin.
 
 ---
 
@@ -68,9 +68,10 @@ polynomial kernels, so `exp`, `log`, `sin`, … can differ by 1–3 ulp per call
 iterative solver that is the dominant residual. Options, in order of effort:
 
 1. **Accept it** with a measured tolerance (this is almost always correct).
-2. **Route through the shim** (`--shims`) so all transcendental calls go through one
-   place; later you can drop a Sun-matching kernel into `shims/sun_libm_shim.c`
-   without touching generated code.
+2. **Route through the shim** (`f77port normalize --shims`) so all transcendental
+   calls go through one place. `shims/sun_libm_shim.c` currently passes each call
+   straight to glibc; edit that file to substitute a different kernel. Generated
+   code does not change.
 3. **Port the exact Sun kernel** for a specific call site if a test proves it matters.
 
 ---

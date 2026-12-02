@@ -171,5 +171,6 @@ Keep the un-normalized `.x86.s` for comparison; it is not part of the build.
 * One instruction set per invocation (SPARC reference, x86-64 target).
 * Unsupported FMA forms (`vfnmadd*`, FMA4) and memory-destination FMAs raise
   `UnsupportedError` (exit 3) — never guessed.
-* Transcendentals are not made bit-identical; the shim layer exists to substitute
-  a Sun-matching kernel later if a specific call site proves it matters.
+* Transcendentals are not made bit-identical. `--shims` calls
+  `shims/sun_libm_shim.c`, which currently forwards to glibc; edit that file to
+  substitute a different kernel.

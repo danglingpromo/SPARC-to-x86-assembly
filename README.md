@@ -37,7 +37,6 @@ Outputs (new files only; existing files are never modified):
 |---|---|
 | `myTest.new.x86.s` | normalized assembly, on PASS |
 | `myTest.new.x86.o` | with `--compile` |
-| `myTest.new.x86.f` | only if a source fix is needed |
 
 ## Exit codes
 
@@ -92,7 +91,7 @@ vector reassociation, FTZ. See [`docs/FLOATING_POINT.md`](docs/FLOATING_POINT.md
 .venv/bin/python -m unittest discover -s tests -t .
 ```
 
-107 tests. Runtime tests compile, assemble and **execute** the normalized code;
+113 tests. Runtime tests compile, assemble and **execute** the normalized code;
 `tests/test_high_loop_drift.py` asserts the normalized build is bit-identical to a
 two-rounding reference over 10,000 iterations.
 
@@ -102,5 +101,3 @@ two-rounding reference over 10,000 iterations.
 |---|---|
 | [`docs/ASM_WORKFLOW.md`](docs/ASM_WORKFLOW.md) | command reference, report interpretation, build splicing |
 | [`docs/FLOATING_POINT.md`](docs/FLOATING_POINT.md) | numerics contract, measured drift |
-| [`PLAN.md`](PLAN.md) | design rationale |
-| `PORTING_GUIDE.md`, `FLAG_MAPPING.md`, `ABI_AND_LINKAGE.md`, `SOLARIS_TRAPS.md`, `CHECKLISTS.md` | background for the wider Fortran/C port; not needed to run the tool |
