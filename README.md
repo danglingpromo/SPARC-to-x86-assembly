@@ -56,8 +56,11 @@ Outputs (new files only; existing files are never modified):
 1. **Never invent the Sun flags.** Use `f77port init --preset solaris9` (or
    `--sun="-g -O -KPIC -DSYSV -xarch=v9"`), then let every command read
    `.f77port.json`.
-2. **Trust the verdict.** `PASS` = arithmetic is bit-identical to the reference;
-   only `exp/log/sin/pow` may differ by a few ulp. `FAIL` = do not splice.
+2. **Trust the verdict, but know what it says.** `PASS` = the operation mix
+   matches and the normalized assembly passed its verify gate, which is the
+   precondition for bit-identity, not a runtime measurement of it. Only
+   `exp/log/sin/pow` may differ by a few ulp, since those are library calls the
+   tool does not rewrite. `FAIL` = do not splice.
 3. **Never edit a `.sparc.s`.** It is the ground truth.
 4. **Only write `*.new.x86.*`.** Never overwrite `.x86.s`, `.x86.f` or `.sparc.s`.
 5. **Commit per concern** and keep the test suite green (see below).

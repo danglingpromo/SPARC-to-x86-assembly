@@ -45,8 +45,20 @@ the same arithmetic. `-fast` does not, and `f77port flags` says so:
 | `variance op present on x86: <class>` | gfortran flags are wrong — use the audit set (§5) |
 | `FP classes only on SPARC side` | the source you compiled is not the source behind the listing |
 | `FP classes only on x86 side` | same, in reverse — check `#ifdef SYSV` and inlined helpers |
-| `class <name> share differs by <n>` | the two files compute different things |
+| `class <name> share differs by <n>` | the operation mixes differ — check the source, and check the loop body extent (below) |
 | `no loop body found in the ... listing` | a note, not a failure: the loop was inlined; whole-file counts still apply |
+
+**The comparison counts operations; it does not execute code.** A `PASS` means the
+`+ - * / SQRT` operations are the same *kind* and in the same *proportion* — which
+is the strongest statement available from static text, and the reason `normalize`
+then rewrites the assembly to force the same rounding. It is not a claim that the
+two builds return the same numbers. Only running both would establish that.
+
+When a comparison fails only in the loop-body section while the whole-file check
+passes, suspect the body *extent* before suspecting the source. SPARC's branch
+delay slot is one instruction past the branch and the tool counts it; a compiler
+that schedules work differently across that boundary can make two equivalent loops
+look unlike.
 
 A `PASS` with a drifting downstream result means the delta is outside the FPU, not a
 rounding problem. Go to §9.
