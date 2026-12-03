@@ -751,9 +751,16 @@ def build_report(sparc_text: str, x86_text: str) -> Report:
     # A build log has no instructions at all, so it must be detected before the
     # emptiness verdict: "unparsed=both" is true but unhelpful, whereas
     # "build-log=both" says what to go and fix.
+    #
+    # Gated on the side not being a listing. A wrapper that echoes its command
+    # into the same file as the listing leaves two log-shaped lines above 50
+    # real instructions; the listing parses fine and is the actual input, so
+    # calling it a build log contradicts the op counts printed beside it
+    # (first=build-cmd, sp=53) and sends the reader after the wrong problem.
+    # The successful parse wins over the heuristic.
     build_log = ""
-    s_log = _looks_like_build_log(s_lines)
-    x_log = _looks_like_build_log(x_lines)
+    s_log = _looks_like_build_log(s_lines) and not sh.has_listing_structure
+    x_log = _looks_like_build_log(x_lines) and not xh.has_listing_structure
     if s_log and x_log:
         build_log = "both"
     elif s_log:
