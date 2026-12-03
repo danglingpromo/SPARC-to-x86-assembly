@@ -230,6 +230,13 @@ def compare_ratios(a: Histogram, b: Histogram) -> RatioComparison:
 
 @dataclass
 class Report:
+    """Comparison of one SPARC listing against one x86 listing.
+
+    ``receipt()`` is the important part for human-in-the-loop use: it renders
+    everything that matters as a single line short enough to retype or read out
+    over a phone. The full ``render()`` is for a terminal you are sitting at.
+    """
+
     sparc_hist: Histogram
     x86_hist: Histogram
     leaks: LeakReport
@@ -241,6 +248,47 @@ class Report:
     #: comparison is vacuously "OK" on empty input, so a garbled or non-SPARC
     #: file would otherwise report a confident PASS on nothing.
     empty: bool = False
+
+    def receipt(self, name: str = "") -> str:
+        """One line, under 100 characters where possible, meant to be retyped.
+
+        Format::
+
+            NAME: FAIL mix=+fma/x87 dev=0.667 sp=13 x86=12 unf=1.08 loop=1.00
+
+        Every field is a fixed short key so the line stays parseable by eye and
+        by a human relaying it. ``dev`` is the worst class-share deviation at
+        whole-file level; ``loop`` is the same inside the dominant loop body, or
+        ``-`` when no loop was found. Leaks are named, not counted, because the
+        presence of ``fma`` is the actionable fact and its count is not.
+        """
+        verdict = "EMPTY" if self.empty else (
+            "PASS" if self.ratios.ok and self.leaks.clean else "FAIL")
+        parts = [f"{name}:" if name else "report:", verdict]
+
+        bad = sorted(self.leaks.leaks)
+        parts.append("mix=" + ("clean" if not bad else ",".join(bad)))
+
+        # Name the single worst-offending class; a bare number hides which
+        # operation moved, which is the thing worth relaying.
+        dev = self.ratios.worst_deviation
+        worst = ""
+        if self.ratios.deviations:
+            cls, val = max(self.ratios.deviations.items(), key=lambda kv: kv[1])
+            if val >= 0.001:
+                worst = f"({cls})"
+        parts.append(f"dev={dev:.3f}{worst}")
+
+        only = sorted(self.ratios.only_in_sparc) + sorted(self.ratios.only_in_x86)
+        if only:
+            parts.append("only=" + ",".join(only))
+
+        parts.append(f"sp={self.sparc_hist.total_fp}")
+        parts.append(f"x86={self.x86_hist.total_fp}")
+        parts.append(f"unf={self.ratios.unroll_factor:.2f}")
+        parts.append("loop=" + (f"{self.loop_ratios.worst_deviation:.2f}"
+                                if self.loop_ratios else "-"))
+        return " ".join(parts)
 
     def render(self) -> str:
         out: list[str] = []

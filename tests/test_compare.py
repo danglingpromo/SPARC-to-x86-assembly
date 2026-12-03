@@ -139,6 +139,49 @@ class TestBranchDelaySlot(unittest.TestCase):
                         f"driver-loop verdict: {rep.loop_ratios}")
 
 
+class TestReceipt(unittest.TestCase):
+    """The one-line receipt is the hand-retypable output channel.
+
+    It has to stay short enough to read out over a phone and carry the few
+    facts that actually drive a decision: verdict, which variance ops leaked,
+    the worst deviation and which class caused it, the op totals, the unroll
+    factor, and the loop-body deviation.
+    """
+
+    def _receipt(self, sparc: str, x86: str, name: str = "t") -> str:
+        return compare.build_report(sparc, x86).receipt(name)
+
+    def test_pass_receipt_shape(self):
+        line = self._receipt((FIX / "sample.sparc.s").read_text(),
+                             (FIX / "sample.x86.s").read_text())
+        self.assertTrue(line.startswith("t: PASS"), line)
+        self.assertIn("mix=clean", line)
+        self.assertIn("dev=0.000", line)
+        self.assertIn("sp=", line)
+        self.assertIn("x86=", line)
+        self.assertIn("unf=", line)
+        self.assertIn("loop=", line)
+
+    def test_fail_receipt_names_leaks_and_offender(self):
+        line = self._receipt((FIX / "sample.sparc.s").read_text(),
+                             (FIX / "leaky.x86.s").read_text())
+        self.assertIn("FAIL", line)
+        self.assertIn("fma", line)
+        # The worst-deviating class must be named, not just its magnitude.
+        self.assertRegex(line, r"dev=[0-9.]+\([a-z_]+\)")
+
+    def test_receipt_stays_short(self):
+        """Under 100 characters even for the worst case we can construct."""
+        line = self._receipt((FIX / "sample.sparc.s").read_text(),
+                             (FIX / "leaky.x86.s").read_text())
+        self.assertLess(len(line), 100, f"{len(line)} chars: {line}")
+
+    def test_empty_receipt_is_not_pass(self):
+        line = self._receipt("", "")
+        self.assertIn("EMPTY", line)
+        self.assertNotIn("PASS", line)
+
+
 class TestVacuousInput(unittest.TestCase):
     """Empty or unparsable input must not look like a pass.
 

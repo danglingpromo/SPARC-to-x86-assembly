@@ -76,11 +76,25 @@ Outputs (new files only; existing files are never modified):
 ```sh
 f77port flags --sun="-g -O -KPIC -DSYSV"   # sun flags -> gfortran audit flags
 f77port compare a.sparc.s b.x86.s --strict  # ratios, leaks, loop body
+f77port compare a.sparc.s b.x86.s --receipt # one line, for relaying by hand
 f77port normalize b.x86.s -o b.new.x86.s    # rewrite one listing
 f77port pair foo.f foo.sparc.s --compile    # single file end to end
 f77port doctor                              # is this machine ready?
 f77port explain                             # what a report means
 ```
+
+`--receipt` prints a single line under 100 characters so a result can be retyped
+or read out from another machine:
+
+```
+myTest: PASS mix=clean dev=0.000 sp=2 x86=2 unf=1.00 loop=0.00
+sample: FAIL mix=fma,x87 dev=0.500(fadd) only=fadd,fmul sp=2 x86=0 unf=1.00 loop=-
+```
+
+Columns are `verdict`, variance ops (`mix=`), worst class-share deviation and the
+class causing it, classes present on one side only, op totals, unroll factor, and
+the same deviation inside the hottest loop. See
+[`docs/ASM_WORKFLOW.md`](docs/ASM_WORKFLOW.md#3-compare-sparcs-x86s).
 
 ## What normalization does
 
