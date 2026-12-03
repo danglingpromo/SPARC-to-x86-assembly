@@ -224,14 +224,47 @@ HEADER = """\
 """
 
 
+def _dialect_of(lines) -> str:
+    """Guess the dialect of a listing from its register names.
+
+    Mnemonics are a poor test: the classifier's SPARC table only names the
+    operations it cares about, so most SPARC mnemonics fall through to INT and
+    the x86 listing "parses" as SPARC without complaint. Registers are
+    unambiguous. SPARC uses %g/%o/%l/%i/%f plus %sp/%fp; x86-64 uses
+    %r*/%e*/%xmm/%ymm/%st with an explicit %rsp. Score a few known mnemonics
+    too, but let registers dominate.
+    """
+    from . import asmparse
+    sparc_regs = 0
+    x86_regs = 0
+    for ln in lines:
+        if ln.kind is not asmparse.Kind.INSTR:
+            continue
+        for op in ln.operands:
+            tok = op.strip()
+            if not tok.startswith("%"):
+                continue
+            low = tok.lower()
+            if low.startswith(("%g", "%o", "%l", "%i", "%f", "%sp", "%fp")):
+                sparc_regs += 1
+            elif low.startswith(("%r", "%e", "%xmm", "%ymm", "%zmm", "%st")):
+                x86_regs += 1
+    if not sparc_regs and not x86_regs:
+        return ""
+    return "sparc" if sparc_regs > x86_regs else "x86"
+
+
 def _candidate_listings(directory: pathlib.Path,
                         exclude: pathlib.Path | None = None
                         ) -> list[pathlib.Path]:
-    """Files in ``directory`` that look like real assembly, not logs or source.
+    """Files in ``directory`` that look like real *SPARC* listings.
 
-    A file qualifies when it parses as SPARC assembly and yields at least one
-    instruction. That is a content test rather than an extension test, because
-    the extension is exactly what was wrong in the first place.
+    The obvious test -- "parses without errors and yields instructions" -- is
+    useless here: the x86 listing parses as SPARC too, because every x86
+    mnemonic the classifier does not recognise becomes a synthetic INT entry.
+    That is how a directory with one SPARC listing, one x86 listing and one log
+    came back as "nearby=3". The dialect is decided by register names, which
+    cannot be confused.
     """
     from . import asmparse, compare
     out: list[pathlib.Path] = []
@@ -247,8 +280,11 @@ def _candidate_listings(directory: pathlib.Path,
         if not text.strip():
             continue
         lines = asmparse.parse(text, asmparse.SPARC)
-        hist = compare.histogram(lines, asmparse.SPARC)
-        if hist.has_instructions and not compare._looks_like_build_log(lines):
+        if compare._looks_like_build_log(lines):
+            continue
+        if not any(ln.kind is asmparse.Kind.INSTR for ln in lines):
+            continue
+        if _dialect_of(lines) == "sparc":
             out.append(p)
     return out
 
