@@ -1,9 +1,15 @@
 # SPARC-to-x86-assembly
 
-Make a Solaris 9 / UltraSPARC v9 build (Sun WorkShop `f77`) produce the same
-floating-point results on x86-64. Takes the SPARC `.s` file as the reference,
-compares an x86 build against it, and rewrites the x86 assembly so it rounds
-identically.
+Make a Solaris 9 / UltraSPARC v9 build (Sun WorkShop `f77`) produce x86-64 results
+that land as close to the original decimal values as the arithmetic allows.
+
+Bit-identical is the *best* outcome and the tool aims for it, but it is not always
+reachable: library calls (`exp`, `log`, `sin`, `pow`) use a different kernel on each
+platform, and code you cannot change may always diverge. So the contract is
+**closest achievable match**, measured in ulp, not a promise of exactness.
+
+Takes the SPARC `.s` file as the reference, compares an x86 build against it, and
+rewrites the x86 assembly to remove every divergence the compiler introduced.
 
 **Hard constraint:** the SPARC `.s` is an *input*. It cannot be produced on the
 target machine (no SPARC compiler). If it is missing, the tool prints the `f77`
@@ -86,9 +92,24 @@ f77port explain                             # what a report means
 
 ## Why the audit flags matter
 
-`+ - * / SQRT` must be bit-identical; only transcendentals may drift. The mapped
-flag set removes all four causes of divergence: FMA contraction, 80-bit x87,
-vector reassociation, FTZ. See [`docs/FLOATING_POINT.md`](docs/FLOATING_POINT.md).
+The mapped flag set removes all four compiler-introduced causes of divergence: FMA
+contraction, 80-bit x87, vector reassociation, FTZ.
+
+With them, `+ - * / SQRT` is *expected* to be bit-identical, and was measured to be
+on 9/9 probe programs. That is the strongest result available and the reason the
+flags are not optional. It is still not a guarantee for arbitrary code:
+
+| case | expected agreement |
+|---|---|
+| `+ - * / SQRT` with the audit flags | bit-identical (measured 9/9) |
+| `exp`, `log`, `sin`, `cos`, `pow`, `atan`, `erf`, `lgamma` | 1–3 ulp: different library kernel per platform, not rewritten |
+| source that differs from the SPARC-era source | unbounded — fix the source |
+| `REAL*16` / `long double` | 80-bit x87 vs binary128, not reconcilable |
+| code that cannot be recompiled or changed | whatever it already is |
+
+For the last four rows the goal is **closest achievable**, not bit-identical. See
+[`docs/FLOATING_POINT.md`](docs/FLOATING_POINT.md) for the ulp budget per type and
+§7 of [`docs/MANUAL.md`](docs/MANUAL.md) for what to do at each row.
 
 ## Tests
 

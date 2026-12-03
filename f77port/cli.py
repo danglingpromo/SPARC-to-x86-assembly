@@ -80,10 +80,15 @@ def _resolve_config(args: argparse.Namespace) -> dict | None:
         explicit.append(extra)
 
     try:
+        # interactive=None lets config.resolve consult sys.stdin.isatty().
+        # Forcing True here (the old behaviour when --no-prompt was absent)
+        # made every command prompt even when stdin was not a terminal, so
+        # ``input()`` raised EOFError or, worse, blocked on a real one.
+        interactive = False if getattr(args, "no_prompt", False) else None
         cfg, source = config_mod.resolve(
             explicit_flags=explicit or None,
             preset=getattr(args, "preset", None),
-            interactive=not getattr(args, "no_prompt", False),
+            interactive=interactive,
             config_path=getattr(args, "config", None),
         )
     except config_mod.ConfigError as exc:
