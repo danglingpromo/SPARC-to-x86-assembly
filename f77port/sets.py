@@ -215,6 +215,35 @@ HEADER = """\
 """
 
 
+def _candidate_listings(directory: pathlib.Path,
+                        exclude: pathlib.Path | None = None
+                        ) -> list[pathlib.Path]:
+    """Files in ``directory`` that look like real assembly, not logs or source.
+
+    A file qualifies when it parses as SPARC assembly and yields at least one
+    instruction. That is a content test rather than an extension test, because
+    the extension is exactly what was wrong in the first place.
+    """
+    from . import asmparse, compare
+    out: list[pathlib.Path] = []
+    for p in sorted(directory.iterdir()):
+        if not p.is_file() or (exclude is not None and p == exclude):
+            continue
+        if p.suffix not in (".s", ".S", ".asm", ".txt"):
+            continue
+        try:
+            text = p.read_text(errors="replace")
+        except OSError:
+            continue
+        if not text.strip():
+            continue
+        lines = asmparse.parse(text, asmparse.SPARC)
+        hist = compare.histogram(lines, asmparse.SPARC)
+        if hist.has_instructions and not compare._looks_like_build_log(lines):
+            out.append(p)
+    return out
+
+
 def analyze(directory: pathlib.Path | str,
             name: str,
             *,
@@ -266,6 +295,30 @@ def analyze(directory: pathlib.Path | str,
     res.verdict = verdict
     res.notes.extend(notes)
     res.problems.extend(problems)
+
+    # When the SPARC side is not a listing, say so and point at anything nearby
+    # that *is* one. The filename is a convention, not a guarantee: on the
+    # target machine the reference is often sitting under the name the compiler
+    # chose (trouble_sub.s) or the wrapper captured a log under the expected
+    # name. Looking for real assembly by content is more useful than repeating
+    # the convention the user already followed.
+    if report.build_log or report.wrong_lang or report.binary:
+        bad = report.build_log or report.wrong_lang or report.binary
+        if bad == "sparc":
+            cands = _candidate_listings(files.directory, exclude=files.sparc_asm)
+            if cands:
+                res.problems.append(
+                    f"{files.sparc_asm.name} is not assembly; these nearby "
+                    f"files look like real listings: "
+                    + ", ".join(p.name for p in cands)
+                    + f"  (rename one to {files.sparc_asm.name}, or pass it as "
+                      f"the reference)")
+            else:
+                res.problems.append(
+                    f"{files.sparc_asm.name} is not assembly and no other "
+                    f"listing was found in {files.directory} -- regenerate it "
+                    f"on the Solaris machine with 'f77 -g -O -KPIC -DSYSV -S "
+                    f"{name}.f' (no -o) and copy the .s here")
 
     # --- 4. normalize ---------------------------------------------------
     norm = norm_mod.normalize(x86_text,
