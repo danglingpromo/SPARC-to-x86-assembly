@@ -75,6 +75,7 @@ AUDIT_FLAGS = [
 
 #: Optimisation-level mapping: Sun -O/-xO<n> -> gfortran -O<n>.
 _OPT_LEVELS = {
+    "-O0": "-O0",
     "-O": "-O1", "-O1": "-O1", "-O2": "-O2", "-O3": "-O3", "-O4": "-O3", "-O5": "-O3",
     "-xO1": "-O1", "-xO2": "-O2", "-xO3": "-O3",
     "-xO4": "-O3", "-xO5": "-O3",
@@ -229,7 +230,16 @@ def translate(sun_flags: list[str], audit: bool = True) -> FlagTranslation:
             continue
 
         if tok.startswith("-"):
-            res.warnings.append(f"unrecognised flag {tok!r}: dropped")
+            # An unsupported flag is an error, not a warning. Dropping it
+            # quietly produced a build that differed from the SPARC reference
+            # in a way the tool then reported as a numerics problem -- the
+            # wrong diagnosis, and one the user could not act on. Refusing
+            # here means the flag list is either translated or rejected, and
+            # the caller never gets an object built from flags it did not ask
+            # for.
+            res.errors.append(
+                f"unsupported flag {tok!r}: no gfortran equivalent "
+                f"(add a mapping in f77port/flags.py)")
             continue
         # bare token: treat as a linker object / library name, pass through
         flags.append(tok)

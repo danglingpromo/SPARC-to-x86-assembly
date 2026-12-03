@@ -641,6 +641,10 @@ def cmd_improve(args: argparse.Namespace) -> int:
             sun_flags=cfg["sun_flags"],
             extra_flags=(cfg.get("extra_compiler_flags") or [])
             + (args.extra or []),
+            # getattr: a caller that builds its own Namespace (the tests do)
+            # has no reason to know about a flag added later, and a missing
+            # attribute should mean "off", not an AttributeError.
+            rebuild_x86=getattr(args, "rebuild_x86", False),
             write=True)
     except sets_mod.SetError as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
@@ -684,9 +688,9 @@ def cmd_improve(args: argparse.Namespace) -> int:
             print(f"  (build-lib prefers {staged.name} over recompiling the "
                   f"Fortran)")
     else:
+        # The problems were already listed in the report above; repeating them
+        # here doubled the text the user has to read and retype on failure.
         print("verdict   : FAIL -- nothing was staged for the archive")
-        for problem in res.problems:
-            print(f"  ! {problem}")
 
     if args.json:
         import json

@@ -87,10 +87,17 @@ def test_every_sun_library_dropped(lib):
     assert warns([lib], "Sun-only library")
 
 
-def test_unknown_flag_warns_but_does_not_crash():
-    flags = g(["-qsomethingweird"])
-    assert "-qsomothingweird" not in flags
-    assert warns(["-qsomethingweird"], "unrecognised")
+def test_unknown_flag_is_an_error_not_a_warning():
+    """An unsupported flag must fail, not be dropped with a warning.
+
+    Dropping it quietly produced a build that differed from the SPARC
+    reference in a way the tool then reported as a numerics problem -- the
+    wrong diagnosis, and one the user could not act on.
+    """
+    tr = translate(["-qsomethingweird"])
+    assert "-qsomethingweird" not in tr.gfortran_flags
+    assert any("-qsomethingweird" in e for e in tr.errors)
+    assert not any("unrecognised" in w for w in tr.warnings)
 
 
 def test_bare_token_passes_through():

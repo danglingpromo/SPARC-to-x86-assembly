@@ -38,6 +38,30 @@ def test_solaris9_xarch_sets_sparc_mode():
     assert not warns_about(tr, "unrecognised")
 
 
+@pytest.mark.parametrize("spelling", [
+    "-pic", "-PIC", "-KPIC", "-Kpic",
+])
+def test_every_sun_pic_spelling_reaches_the_x86_build(spelling):
+    """The Sun PIC spellings map to -fPIC."""
+    tr = translate(["-g", "-O", spelling, "-DSYSV"])
+    assert "-fPIC" in tr.gfortran_flags
+    assert not warns_about(tr, "unrecognised")
+    assert tr.errors == []
+
+
+@pytest.mark.parametrize("spelling", ["-fPIC", "-fpic"])
+def test_gfortran_pic_spelling_is_rejected(spelling):
+    """-fPIC/-fpic are gfortran syntax, not Sun f77 syntax.
+
+    They are not in the Sun flag vocabulary, so accepting them would mean the
+    tool silently honoured a flag the reference build never saw. An unsupported
+    flag is an error: the caller must know the translation did not cover it.
+    """
+    tr = translate(["-g", "-O", spelling, "-DSYSV"])
+    assert "-fPIC" not in tr.gfortran_flags
+    assert any(spelling in e for e in tr.errors)
+
+
 @pytest.mark.parametrize("isa,expect", [
     ("v9", "v9"), ("v9a", "v9"), ("v9b", "v9"),
     ("v8plus", "v8plus"), ("v8plusa", "v8plus"), ("v8plusb", "v8plus"),
@@ -127,3 +151,14 @@ def test_fast_mode_differs():
     tr = translate(["-O2"], audit=False)
     assert "-march=native" in joined(tr)
     assert "-ffp-contract=off" not in joined(tr)
+
+
+def test_passthrough_arg_forms_kept():
+    """-I dir / -D NAME=1 as separate tokens must survive, not be dropped."""
+    tr = translate(["-I", "/opt/inc", "-D", "FOO=1", "-U", "BAR"])
+    joined_flags = " ".join(tr.gfortran_flags)
+    assert "/opt/inc" in joined_flags
+    assert "FOO=1" in joined_flags
+    assert "BAR" in joined_flags
+    assert not warns_about(tr, "unrecognised")
+    assert tr.errors == []
