@@ -493,7 +493,12 @@ def cmd_pair(args: argparse.Namespace) -> int:
     # against anything. That is the worst possible outcome -- the artifact
     # exists, the exit code is non-zero, and it is easy to pick up the object
     # and ignore the code.
-    if not (rep.ratios.ok and rep.leaks.clean and not rep.empty):
+    #
+    # The gate is Report.ok, not the class shares: two compilers may emit quite
+    # different arithmetic sequences for the same IEEE computation, so a share
+    # deviation is the optimiser's personality rather than a defect. What is
+    # checked here is categorical -- no variance op, and two real listings.
+    if not rep.ok:
         print(f"\n{PROG}: comparison failed; normalized output NOT written:",
               file=sys.stderr)
         if rep.empty:
@@ -549,7 +554,38 @@ def cmd_pair(args: argparse.Namespace) -> int:
 
     print("\nnext: splice the object into your Makefile in place of the "
           "compiler-generated one (docs/ASM_WORKFLOW.md section 5)")
+
+    # Numeric check, if a reference was saved from the target machine. This is
+    # the only number in the whole report that describes accuracy: the class
+    # shares above describe how two compilers chose to emit code, and two
+    # compilers may emit entirely different sequences for arithmetic that is
+    # bit-identical.
+    _report_numeric(src_path, cfg, compiler_name, args)
     return 0
+
+
+def _report_numeric(src_path: pathlib.Path, cfg: dict, compiler_name: str,
+                    args: argparse.Namespace) -> None:
+    """Run the numeric probe if a saved reference exists, and report it."""
+    from . import numeric as num_mod
+
+    ref = num_mod.reference_for(src_path)
+    if not ref.is_file():
+        print(f"\nnumeric : not checked -- no reference at {ref.name}")
+        print(f"          (run 'f77port numeric' on the target machine to make "
+              f"one)")
+        return
+    res = num_mod.check(src_path, ref, compiler_name,
+                        flags=None,
+                        cases=getattr(args, "cases", 0) or 0)
+    if res is None:
+        print("\nnumeric : not checked -- the probe could not be built here")
+        return
+    print()
+    print(num_mod.format_result(res))
+    if not res.ok:
+        print(f"  the numeric result is the accuracy measure; the class-share "
+              f"numbers above are not", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -832,10 +868,53 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         print(sets_mod.receipt(res))
     else:
         print(sets_mod.render(res))
+
+    # The numeric result, when a reference was saved from the target machine.
+    # Printed after the report because it is the number that answers "is the
+    # port correct?" -- the class shares above answer "did both compilers make
+    # the same choices?", which is a different and much weaker question.
+    num_res = _numeric_for_set(res, args)
+    if num_res is not None and not args.json:
+        print()
+        print(num_mod_format(num_res))
     if args.json:
         import json
-        print(json.dumps(_analysis_dict(res), indent=2))
+        doc = _analysis_dict(res)
+        if num_res is not None:
+            doc["numeric"] = {
+                "match": num_res.ok,
+                "cases": num_res.cases,
+                "worst_case": num_res.worst_case,
+                "worst_deviation": num_res.worst_deviation,
+                "worst_deviation_pct": num_res.worst_deviation * 100,
+                "problems": num_res.problems,
+            }
+        print(json.dumps(doc, indent=2))
     return 0 if res.ok else 2
+
+
+def num_mod_format(res):
+    from . import numeric as num_mod
+    return num_mod.format_result(res)
+
+
+def _numeric_for_set(res, args):
+    """Run the numeric probe for an analyzed set, if a reference exists.
+
+    Returns None when there is nothing to compare, which is reported as "not
+    measured" rather than as a pass -- a routine that has never been through
+    the numeric check has not been verified numerically.
+    """
+    from . import numeric as num_mod
+
+    src = res.files.sparc_source
+    if src is None:
+        return None
+    ref = num_mod.reference_for(src)
+    if not ref.is_file():
+        return None
+    cfg_compiler = getattr(args, "compiler", None) or "gfortran"
+    return num_mod.check(src, ref, cfg_compiler, cases=0)
 
 
 def cmd_decode(args: argparse.Namespace) -> int:

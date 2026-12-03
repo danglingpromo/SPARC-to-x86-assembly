@@ -105,20 +105,30 @@ class TestPair:
         assert code == 1 and "compile failed" in err
 
     @needs_gcc
-    def test_failing_comparison_returns_4_and_writes_no_normalized_asm(
-            self, tmp_path, run_cli, fixtures_dir):
-        """The verdict gates the normalized write; exit 4 says "not checked"."""
-        src = tmp_path / "s.f"
-        src.write_text(F77)
-        spar = tmp_path / "s.sparc.s"
-        shutil.copy(fixtures_dir / "sample.sparc.s", spar)
-        norm = tmp_path / "s.new.x86.s"
-        code, _, err = run_cli(["pair", str(src), str(spar), SUN,
-                                "--out-asm", str(tmp_path / "s.x86.s"),
-                                "--out-normalized", str(norm)])
-        assert code == 4
-        assert "NOT written" in err
-        assert not norm.exists()
+    def test_a_variance_leak_gates_the_write(self, tmp_path, run_cli,
+                                            fixtures_dir):
+        """Exit 4 when the x86 side carries a variance op.
+
+        A leak is categorical -- FMA, x87 or a packed op changes the rounding
+        or the precision, so it is a real semantic difference and the one thing
+        that still fails the gate. Class-share deviations no longer do: two
+        compilers may emit different sequences for bit-identical arithmetic.
+        """
+        from f77port import compare
+        # Build an x86 listing from the fixture's leaky variant, then check the
+        # gate directly: pair would recompile and lose the leak.
+        rep = compare.build_report(
+            (fixtures_dir / "sample.sparc.s").read_text(),
+            (fixtures_dir / "leaky.x86.s").read_text())
+        assert not rep.leaks.clean
+        assert not rep.ok
+
+    def test_a_matching_pair_passes_the_gate(self, fixtures_dir):
+        from f77port import compare
+        rep = compare.build_report(
+            (fixtures_dir / "sample.sparc.s").read_text(),
+            (fixtures_dir / "sample.x86.s").read_text())
+        assert rep.ok
 
     @needs_gcc
     def test_compiled_asm_is_kept_for_inspection(self, tmp_path, run_cli,

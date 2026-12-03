@@ -620,3 +620,45 @@ def _relative(a: str, b: str) -> float | None:
     if denom == 0:
         return 0.0
     return abs(fa - fb) / denom
+
+#: Suffix of the probe output saved on the target machine. Keeping the naming
+#: in one place means `numeric`, `pair` and `analyze` cannot disagree about
+#: where the reference lives.
+REFERENCE_SUFFIX = ".numprobe.sparc.txt"
+
+
+def reference_for(source: pathlib.Path) -> pathlib.Path:
+    """Path of the saved SPARC probe output for ``source``."""
+    stem = source.name
+    for suffix in (".sparc.f", ".sparc.F", ".f", ".F", ".for", ".f77"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    return source.with_name(stem + REFERENCE_SUFFIX)
+
+
+def check(source: pathlib.Path, reference: pathlib.Path,
+          compiler: str, flags: list[str] | None = None,
+          cases: int = 0) -> "NumericResult | None":
+    """Run the probe locally and diff it against a saved reference.
+
+    Returns None when there is nothing to compare -- no reference file, no
+    source, or no compiler. Callers treat that as "not measured", which is
+    different from "measured and equal": a routine with no numeric check has
+    not been verified numerically, and saying so is more useful than silence.
+    """
+    import tempfile
+
+    if not source.is_file() or not reference.is_file():
+        return None
+    if __import__("shutil").which(compiler) is None:
+        return None
+    try:
+        sig = parse_signature(source.read_text(errors="replace"))
+        driver = generate_driver(sig, cases=cases)
+        with tempfile.TemporaryDirectory() as td:
+            here = compile_and_run(driver, [source], compiler,
+                                   pathlib.Path(td), flags)
+    except (NumericError, OSError):
+        return None
+    return compare_with_deviation(reference.read_text(), here)

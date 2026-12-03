@@ -388,3 +388,77 @@ class TestNumericCli:
         code, _, err = run_cli(["numeric", str(bad)])
         assert code == 2
         assert "no SUBROUTINE" in err
+
+
+class TestAutomaticCheck:
+    """`pair` and `analyze` must report the numeric result without being asked.
+
+    The class shares describe how two compilers emitted code; the numeric
+    deviation describes whether the answers agree. Leaving the second one to a
+    separate command meant it was easy to read the first and stop.
+    """
+
+    def test_reference_for_strips_the_set_suffix(self):
+        p = pathlib.Path("/x/foo.sparc.f")
+        assert numeric.reference_for(p).name == "foo.numprobe.sparc.txt"
+
+    def test_reference_for_plain_source(self):
+        p = pathlib.Path("/x/foo.f")
+        assert numeric.reference_for(p).name == "foo.numprobe.sparc.txt"
+
+    def test_check_returns_none_without_a_reference(self, tmp_path):
+        src = tmp_path / "a.f"
+        src.write_text((FIXTURES / "loops.f").read_text())
+        assert numeric.check(src, tmp_path / "nope.txt", "gfortran") is None
+
+    def test_check_returns_none_without_a_source(self, tmp_path):
+        ref = tmp_path / "r.txt"
+        ref.write_text("case1 ACC 1.0E+00\n")
+        assert numeric.check(tmp_path / "nope.f", ref, "gfortran") is None
+
+    def test_check_returns_none_without_a_compiler(self, tmp_path):
+        src = tmp_path / "a.f"
+        src.write_text((FIXTURES / "loops.f").read_text())
+        ref = tmp_path / "r.txt"
+        ref.write_text("x\n")
+        assert numeric.check(src, ref, "no-such-compiler-xyz") is None
+
+    @needs_gfortran
+    def test_check_matches_its_own_reference(self, tmp_path):
+        src = tmp_path / "a.sparc.f"
+        src.write_text((FIXTURES / "loops.f").read_text())
+        ref = numeric.reference_for(src)
+        sig = numeric.parse_signature(src.read_text())
+        ref.write_text(numeric.compile_and_run(
+            numeric.generate_driver(sig), [src], "gfortran", tmp_path))
+        res = numeric.check(src, ref, "gfortran")
+        assert res is not None and res.ok
+
+    @needs_gfortran
+    def test_analyze_prints_the_numeric_line(self, tmp_path, run_cli,
+                                            fixtures_dir):
+        import shutil
+        d = tmp_path / "w"
+        d.mkdir()
+        shutil.copy(fixtures_dir / "sample.sparc.s", d / "t.sparc.s")
+        shutil.copy(fixtures_dir / "sample.x86.s", d / "t.x86.s")
+        src = d / "t.sparc.f"
+        src.write_text((FIXTURES / "trouble_sub.f").read_text())
+        sig = numeric.parse_signature(src.read_text())
+        numeric.reference_for(src).write_text(numeric.compile_and_run(
+            numeric.generate_driver(sig), [src], "gfortran", tmp_path))
+        code, out, _ = run_cli(["analyze", str(d), "t", "--sun=-g -O"])
+        assert "numeric:" in out
+
+    def test_analyze_says_nothing_when_there_is_no_reference(self, tmp_path,
+                                                             run_cli,
+                                                             fixtures_dir):
+        """Absence must be silent, not a false MATCH."""
+        import shutil
+        d = tmp_path / "w"
+        d.mkdir()
+        shutil.copy(fixtures_dir / "sample.sparc.s", d / "t.sparc.s")
+        shutil.copy(fixtures_dir / "sample.x86.s", d / "t.x86.s")
+        (d / "t.sparc.f").write_text((FIXTURES / "trouble_sub.f").read_text())
+        code, out, _ = run_cli(["analyze", str(d), "t", "--sun=-g -O"])
+        assert "numeric:" not in out
