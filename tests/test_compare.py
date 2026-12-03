@@ -302,6 +302,30 @@ class TestWrongFileDiagnosis:
         assert "build-log=both" in line
         assert "not the .s listing" in line
 
+    def test_wrapper_echo_above_a_real_listing_is_not_a_build_log(self):
+        """A successful parse outranks the log heuristic.
+
+        Seen in practice as a self-contradicting receipt:
+            verdict=PASS build-log=sparc first=build-cmd sp=53 x86=61
+        A wrapper that echoes its command into the same file as the listing
+        leaves two log-shaped lines above 50 real instructions. The listing
+        parsed fine, so calling it a log contradicts the op counts printed
+        beside it and sends the reader after the wrong problem.
+        """
+        logged = ("compiling: f77 -g -O -c x.f\n"
+                  "f77: Warning: unused\n") + SPARC_OK
+        rep = compare.build_report(logged, X86_OK)
+        assert rep.build_log == ""
+        assert rep.empty_side == ""
+        assert rep.sparc_hist.total_fp > 0
+        assert "build-log" not in rep.receipt("t")
+
+    def test_build_log_on_one_side_only_still_named(self):
+        log = "sparc_compile_rc=0\nf77 -g -O -S x.f\nx.f(1): Warning: hi\n"
+        rep = compare.build_report(log, X86_OK)
+        assert rep.build_log == "sparc"
+        assert rep.empty_side == "sparc"
+
     def test_real_listing_is_not_a_build_log(self):
         assert compare.build_report(SPARC_OK, X86_OK).build_log == ""
 
