@@ -281,31 +281,52 @@ def insert_mxcsr_guard(lines: list[Line]) -> GuardResult:
                     f"{name}: makes calls but has no frame pointer; "
                     f"MXCSR guard not inserted (rebuild with -fno-omit-frame-pointer)")
             else:
-                # leaf: insert an %rsp-relative guard before the first instruction
-                res.text.extend([
-                    f"\tsubq\t${GUARD_RESERVE}, %rsp",
-                    "\tstmxcsr\t(%rsp)",
-                    "\tmovl\t(%rsp), %eax",
-                    f"\tandl\t${MXCSR_CLEAR_MASK}, %eax",
-                    "\tmovl\t%eax, 4(%rsp)",
-                    "\tldmxcsr\t4(%rsp)",
-                    f"\t.cfi_adjust_cfa_offset {GUARD_RESERVE}",
-                ])
-                res.guards_inserted += 1
-                # emit the instruction, then arrange restore at each ret
-                res.text.append(ln.raw)
-                j = i + 1
-                while j < end:
-                    lj = lines[j]
-                    if lj.kind is Kind.INSTR and lj.mnemonic in ("ret", "retq"):
-                        res.text.append(f"\t.cfi_adjust_cfa_offset -{GUARD_RESERVE}")
-                        res.text.append("\tldmxcsr\t(%rsp)")
-                        res.text.append(f"\taddq\t${GUARD_RESERVE}, %rsp")
-                        res.restore_inserted += 1
-                    res.text.append(lj.raw)
-                    j += 1
-                i = end
-                handled = True
+                # Leaf: no frame pointer, so every frame-relative offset in the
+                # body is expressed relative to %rsp. Reserving guard space by
+                # `subq $16, %rsp` shifts all of them and silently corrupts
+                # stack-passed arguments and spilled locals -- measured as a
+                # library object that linked cleanly, ran, and returned 0.0
+                # where the plain build returned 2.65625.
+                #
+                # Do not move %rsp at all. Use the red zone instead: the 128
+                # bytes below %rsp that no signal handler, interrupt or call may
+                # touch, guaranteed by the x86-64 ABI for exactly this purpose.
+                # A leaf function makes no calls by definition, so the red zone
+                # is stable for the whole body.
+                #
+                # The compiler cannot have used it: with -O1/-O2 and an
+                # omitted frame pointer, gcc emits no negative %rsp offsets
+                # (those only appear after a `subq`). Verified on the test
+                # corpus; if one ever appears we detect it and decline below
+                # rather than corrupt it.
+                neg = [o.strip() for b in body
+                       if b.kind is Kind.INSTR for o in b.operands
+                       if o.strip().startswith("-") and o.strip().endswith("(%rsp)")]
+                if neg:
+                    res.notes.append(
+                        f"{name}: leaf function addresses its red zone "
+                        f"({neg[0]}); MXCSR guard not inserted to avoid "
+                        f"overwriting it. Rebuild with -fno-omit-frame-pointer.")
+                else:
+                    res.text.extend([
+                        "\tstmxcsr\t-8(%rsp)",
+                        "\tmovl\t-8(%rsp), %eax",
+                        f"\tandl\t${MXCSR_CLEAR_MASK}, %eax",
+                        "\tmovl\t%eax, -4(%rsp)",
+                        "\tldmxcsr\t-4(%rsp)",
+                    ])
+                    res.guards_inserted += 1
+                    res.text.append(ln.raw)
+                    j = i + 1
+                    while j < end:
+                        lj = lines[j]
+                        if lj.kind is Kind.INSTR and lj.mnemonic in ("ret", "retq"):
+                            res.text.append("\tldmxcsr\t-8(%rsp)")
+                            res.restore_inserted += 1
+                        res.text.append(lj.raw)
+                        j += 1
+                    i = end
+                    handled = True
         if handled:
             continue
 
@@ -450,7 +471,7 @@ def verify(text_lines: list[str]) -> VerifyResult:
     def _is_guard_slot(op: str) -> bool:
         # framed slots are -K(%rbp); leaf slots are (%rsp) / 4(%rsp)
         return (op.endswith("(%rbp)") and op.startswith("-")) or \
-               op in ("(%rsp)", "4(%rsp)")
+               op in ("(%rsp)", "4(%rsp)", "-4(%rsp)", "-8(%rsp)")
 
     # Every guard save introduces a slot; every return path must restore *some*
     # saved slot.  Leaf functions legitimately restore more times than they save
@@ -458,7 +479,7 @@ def verify(text_lines: list[str]) -> VerifyResult:
     def _is_guard_slot(op: str) -> bool:
         # framed slots are -K(%rbp); leaf slots are (%rsp) / 4(%rsp)
         return (op.endswith("(%rbp)") and op.startswith("-")) or \
-               op in ("(%rsp)", "4(%rsp)")
+               op in ("(%rsp)", "4(%rsp)", "-4(%rsp)", "-8(%rsp)")
 
     saves = 0
     restores = 0
@@ -473,17 +494,84 @@ def verify(text_lines: list[str]) -> VerifyResult:
     if saves and restores == 0:
         problems.append("guards inserted but never restored")
 
-    # count rets that are not preceded by a restore within the previous 4 instrs
+    # 3. THE guard invariant: it must never move %rsp.
+    #
+    # The save/restore slots are addressed from %rbp precisely so that they stay
+    # reachable regardless of what the compiler does with the stack. A guard that
+    # adjusts %rsp instead shifts every %rsp-relative offset the compiler
+    # emitted -- stack-passed arguments, spills, outgoing call slots -- and
+    # silently corrupts them. That produced a library object that linked
+    # cleanly, ran, and returned 0.0 instead of 2.65625.
+    #
+    # This is cheap to check and impossible to get wrong at runtime, so check it
+    # statically rather than trusting the emitter.
     for i, (m, ops) in enumerate(instr):
-        if m not in ("ret", "retq"):
+        if m not in ("subq", "sub", "addq", "add"):
             continue
-        window = instr[max(0, i - 4):i]
-        if not any(wm == "ldmxcsr" and len(wo) == 1 and _is_guard_slot(wo[0])
-                   for wm, wo in window):
-            # only complain if the function was actually guarded
-            if saves:
-                problems.append(f"ret at instruction {i} has no MXCSR restore "
-                                f"nearby")
+        if len(ops) != 2 or ops[1].strip() != "%rsp":
+            continue
+        # Moving %rsp is fine when the guard slot is addressed from another
+        # register (the %rbp form reserves a little space and stores to
+        # -K(%rbp), which does not move). It is fatal when the slot itself is
+        # %rsp-relative, because then the store lands at a shifted address and
+        # every compiler-emitted %rsp offset is off by the same amount.
+        for wm, wo in instr[i + 1:i + 3]:
+            if wm == "stmxcsr" and len(wo) == 1 and "%rsp" in wo[0]:
+                problems.append(
+                    f"instruction {i}: guard stores {wo[0]} after adjusting "
+                    f"%rsp; every %rsp-relative offset in the function is "
+                    f"shifted and stack arguments are corrupted -- use %rbp or "
+                    f"the red zone")
+                break
+
+    # Red-zone slots must stay inside the red zone: negative and above -128.
+    # (An %rbp-relative slot is checked by construction and needs no range.)
+    for ln in lines:
+        if ln.kind is not Kind.INSTR or ln.mnemonic not in ("stmxcsr", "ldmxcsr"):
+            continue
+        for op in (o.strip() for o in ln.operands):
+            if not op.endswith("(%rsp)"):
+                continue
+            try:
+                off = int(op[:-len("(%rsp)")], 0)
+            except ValueError:
+                continue
+            if off >= 0 or off < -128:
+                problems.append(
+                    f"line {ln.lineno}: guard slot {op} is outside the red "
+                    f"zone (-128..-1) and may be clobbered")
+
+    # count rets that are not preceded by a restore within the previous 4 instrs
+    #
+    # The check must be per-function. Once *any* function carries a guard, a
+    # global "saves > 0" test demands a restore before every `ret` in the file,
+    # including functions that were deliberately left unguarded (leaf functions
+    # with no frame pointer at all). That reported six spurious failures the
+    # moment the leaf path started declining to insert a guard. A symbol
+    # definition -- a label in column 0 that is not a local .L label -- starts a
+    # new function and resets the state.
+    fn_guarded = False
+    idx = -1
+    for ln in lines:
+        if ln.kind is Kind.LABEL:
+            name = ln.raw.strip().rstrip(":")
+            if name and not name.startswith(".L") and not name.startswith("#"):
+                fn_guarded = False
+            continue
+        if ln.kind is not Kind.INSTR:
+            continue
+        idx += 1
+        m = ln.mnemonic
+        ops = [o.strip() for o in ln.operands]
+        if m == "stmxcsr" and len(ops) == 1 and _is_guard_slot(ops[0]):
+            fn_guarded = True
+            continue
+        if m in ("ret", "retq") and fn_guarded:
+            window = instr[max(0, idx - 4):idx]
+            if not any(wm == "ldmxcsr" and len(wo) == 1
+                       and _is_guard_slot(wo[0]) for wm, wo in window):
+                problems.append(f"ret at instruction {idx} has no MXCSR "
+                                f"restore nearby")
 
     return VerifyResult(ok=not problems, problems=problems)
 
@@ -549,6 +637,11 @@ def normalize(x86_text: str, *, expand_fmas: bool = True,
             gr = insert_mxcsr_guard(asmparse.parse("\n".join(work), X86))
             work = gr.text
             res.guard = gr
+            # A function whose guard could not be inserted is a correctness
+            # caveat the caller must see, not a detail to swallow. Surfacing it
+            # here is what stops "guard silently omitted" from looking like a
+            # successful port.
+            res.notes.extend(gr.notes)
 
     except UnsupportedError as exc:
         res.unsupported = str(exc)

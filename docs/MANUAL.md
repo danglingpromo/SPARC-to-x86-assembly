@@ -115,7 +115,8 @@ set under which the tool's guarantee is reachable:
 ```make
 FFLAGS = -O1 -g -ffp-contract=off -fno-fast-math -fno-tree-vectorize \
          -mfpmath=sse -march=x86-64 -std=legacy -fno-automatic \
-         -finit-local-zero -ffixed-line-length-none -frecord-marker=4
+         -finit-local-zero -ffixed-line-length-none -frecord-marker=4 \
+         -fno-omit-frame-pointer
 ```
 
 Each flag removes one cause of divergence:
@@ -128,6 +129,21 @@ Each flag removes one cause of divergence:
 | `-fno-automatic -finit-local-zero` | Sun's static, zero-filled locals |
 | `-fno-fast-math` | FTZ/DAZ and reassociation |
 | `-frecord-marker=4` | Sun's 4-byte unformatted record markers |
+| `-fno-omit-frame-pointer` | see below — it is about the MXCSR guard, not the arithmetic |
+
+`-fno-omit-frame-pointer` is not a numerics flag. The MXCSR save/restore slots
+are addressed from `%rbp` because the compiler moves `%rsp` freely while
+allocating locals. A guard that reserves its slots with `subq $16, %rsp` shifts
+every `%rsp`-relative offset in the function — stack-passed arguments, spills,
+outgoing call slots — and silently returns wrong answers. Keeping a frame pointer
+costs one register and a `push`; the floating-point instruction mix is
+unchanged.
+
+Functions that gcc still emits without a frame pointer (true leaves with no
+locals) get a **red-zone** guard instead: `-8(%rsp)`/`-4(%rsp)`, the 128 bytes
+the x86-64 ABI guarantees are safe for exactly this purpose. `%rsp` is never
+touched, so no offset can shift. If the compiler has already used the red zone,
+the tool declines to insert a guard and says so rather than overwriting it.
 
 `-O1` matches the SPARC `-O` level without enabling vectorisation. Raise it only
 after the arithmetic matches.

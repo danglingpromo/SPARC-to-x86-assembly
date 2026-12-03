@@ -119,6 +119,74 @@ class TestRuntimeBehaviour(unittest.TestCase):
         out = self._assemble_link_run(d)
         self.assertEqual(out[1], "7")
 
+    def test_guard_never_shifts_rsp(self):
+        """The guard must not adjust %rsp.
+
+        A guard that reserves its slots with `subq $16, %rsp` shifts every
+        %rsp-relative offset the compiler emitted: stack-passed arguments,
+        spills, outgoing call slots. It assembled cleanly, linked cleanly, ran,
+        and returned 0.0 where the plain build returned 2.65625 -- a silent
+        wrong answer, the worst possible outcome for a numerics tool.
+        """
+        d, norm = self._build("-fno-omit-frame-pointer")
+        text = norm.read_text()
+        from f77port import asmparse
+        instr = [(ln.mnemonic, [o.strip() for o in ln.operands])
+                 for ln in asmparse.parse(text, asmparse.X86)
+                 if ln.kind is asmparse.Kind.INSTR]
+        for i, (m, ops) in enumerate(instr):
+            if m not in ("subq", "sub", "addq", "add") or len(ops) != 2:
+                continue
+            if ops[1] != "%rsp":
+                continue
+            for wm, wo in instr[i + 1:i + 3]:
+                if wm == "stmxcsr" and len(wo) == 1 and "%rsp" in wo[0]:
+                    self.fail(f"guard stores {wo[0]} after adjusting %rsp; "
+                              f"every stack offset in the function is now "
+                              f"wrong")
+
+    def test_stack_args_survive_the_guard(self):
+        """A subroutine with more arguments than registers must still work.
+
+        args 7+ arrive on the stack, addressed at fixed positive %rsp offsets.
+        Any guard-induced shift makes them read garbage.
+        """
+        d = self.dir / "stackargs"
+        d.mkdir()
+        (d / "s.f").write_text(
+            "      SUBROUTINE MANY(A,B,C,D,E,F,G,H,R)\n"
+            "      REAL A,B,C,D,E,F,G,H,R\n"
+            "      R = (A*B + C*D) + (E*F + G*H)\n"
+            "      RETURN\n"
+            "      END\n")
+        (d / "main.f").write_text(
+            "      PROGRAM M\n"
+            "      REAL Y\n"
+            "      CALL MANY(1.,2.,3.,4.,5.,6.,7.,8.,Y)\n"
+            "      WRITE(*,'(F8.2)') Y\n"
+            "      END\n")
+        r = self._run("gfortran", "-O1", "-fno-omit-frame-pointer",
+                      "-ffp-contract=off", "-fno-tree-vectorize",
+                      "-mfpmath=sse", "-march=x86-64", "-S", "s.f",
+                      "-o", "s.x86.s", cwd=str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = normalize.normalize((d / "s.x86.s").read_text())
+        self.assertTrue(res.verify.ok, res.verify.problems)
+        self.assertEqual(len(res.notes), 0,
+                         f"guard skipped on a framed function: {res.notes}")
+        (d / "s.f77port.s").write_text(res.text)
+        for step in (
+            ["gcc", "-c", "s.f77port.s", "-o", "s.o"],
+            ["gfortran", "main.f", "s.o", "-o", "run"],
+        ):
+            r = self._run(*step, cwd=str(d))
+            self.assertEqual(r.returncode, 0, f"{step}: {r.stderr}")
+        r = self._run("./run", cwd=str(d))
+        self.assertEqual(r.returncode, 0, f"crash: {r.stderr}")
+        # 1*2+3*4 = 14 ; 5*6+7*8 = 86 ; total 100
+        self.assertEqual(r.stdout.strip(), "100.00", "stack argument corrupted")
+
+
     def test_guard_survives_caller_mxcsr(self):
         """A caller with FTZ/DAZ set must still get gradual underflow inside.
 
@@ -188,6 +256,89 @@ if __name__ == "__main__":
     unittest.main()
 
 @unittest.skipIf(GCC is None, "gcc not available")
+
+
+class TestLeafRedZoneGuard(unittest.TestCase):
+    """Leaf functions have no frame pointer, so their only safe storage is the
+    red zone.
+
+    The naive fix -- `subq $16, %rsp` plus `%rsp`-relative slots -- shifts every
+    stack offset in the function. That is the bug this class exists to prevent.
+    """
+
+    LEAF_C = "double tiny(double a){ return a / 1e300; }\n"
+
+    DRIVER_C = r"""
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+extern double tiny(double);
+int main(void){
+  unsigned int csr = 0x9FC0;               /* FTZ + DAZ + round-toward-zero */
+  __asm__ volatile("ldmxcsr %0"::"m"(csr));
+  double r = tiny(1e-10);                  /* ~1e-310: a denormal */
+  uint64_t v; memcpy(&v, &r, 8);
+  printf("%d\n", (v & 0x000FFFFFFFFFFFFFull) != 0);
+  __asm__ volatile("stmxcsr %0":"=m"(csr));
+  printf("%d\n", (csr & 0x8000) != 0);
+  return 0;
+}
+"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run(self, *cmd):
+        r = subprocess.run(cmd, capture_output=True, text=True, cwd=str(self.dir))
+        self.assertEqual(r.returncode, 0, f"{cmd}: {r.stderr}")
+        return r
+
+    def test_leaf_guard_preserves_denormal_and_restores_caller(self):
+        (self.dir / "l.c").write_text(self.LEAF_C)
+        (self.dir / "m.c").write_text(self.DRIVER_C)
+        self._run(GCC, "-O1", "-fno-omit-frame-pointer", "-ffp-contract=off",
+                  "-fno-tree-vectorize", "-mfpmath=sse", "-march=x86-64",
+                  "-S", "l.c", "-o", "l.s")
+
+        res = normalize.normalize((self.dir / "l.s").read_text())
+        self.assertTrue(res.verify.ok, res.verify.problems)
+        self.assertEqual(len(res.notes), 0,
+                         f"leaf guard declined: {res.notes}")
+        self.assertIn("-8(%rsp)", res.text,
+                      "leaf guard should use the red zone")
+        self.assertNotIn("subq\t$16, %rsp", res.text,
+                         "leaf guard must not move %rsp")
+        (self.dir / "l.norm.s").write_text(res.text)
+
+        self._run(GCC, "-c", "l.norm.s", "-o", "l.o")
+        self._run(GCC, "-O1", "m.c", "l.o", "-o", "run")
+        out = self._run("./run").stdout.split()
+        self.assertEqual(out[0], "1",
+                         "denormal flushed: red-zone guard did not clear FTZ")
+        self.assertEqual(out[1], "1",
+                         "caller's FTZ bit not restored after return")
+
+    def test_leaf_guard_declines_on_compiler_red_zone_use(self):
+        """If the compiler already uses the red zone, refuse rather than clobber."""
+        asm = (
+            "\t.globl\tf_\n"
+            "f_:\n"
+            ".LFB0:\n"
+            "\t.cfi_startproc\n"
+            "\tmovsd\t-16(%rsp), %xmm0\n"
+            "\taddsd\t%xmm1, %xmm0\n"
+            "\tret\n"
+            "\t.cfi_endproc\n")
+        res = normalize.normalize(asm)
+        self.assertTrue(res.notes, "should have declined with a note")
+        self.assertIn("red zone", res.notes[0])
+        self.assertNotIn("stmxcsr", res.text)
+
+
 class TestFortranFmaEquivalence(unittest.TestCase):
     """Prove that f77port's FMA split makes Fortran match SPARC double rounding.
 

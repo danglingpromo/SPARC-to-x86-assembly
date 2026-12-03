@@ -62,6 +62,15 @@ AUDIT_FLAGS = [
     "-finit-local-zero",
     "-ffixed-line-length-none",
     "-frecord-marker=4",
+    # Keep %rbp as a frame pointer. This is about the *guard*, not the code:
+    # the MXCSR save/restore slots must be addressed from a register that the
+    # compiler does not move. Leaf functions without a frame pointer address
+    # their arguments and spills relative to %rsp, so reserving guard space
+    # would shift every one of those offsets. Costs one register and the
+    # prologue `push`; the floating-point instruction mix is unchanged
+    # (verified: identical addss/subss/mulss/divss/andps/comiss counts with
+    # and without this flag).
+    "-fno-omit-frame-pointer",
 ]
 
 #: Optimisation-level mapping: Sun -O/-xO<n> -> gfortran -O<n>.
