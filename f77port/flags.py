@@ -153,6 +153,14 @@ def translate(sun_flags: list[str], audit: bool = True) -> FlagTranslation:
         if tok in ("-pic", "-PIC", "-KPIC", "-Kpic"):
             flags.append("-fPIC")
             continue
+        # gfortran spellings. These are what the tool's own output tells the
+        # user to pass, and what anyone hand-editing a Makefile writes, so
+        # dropping them as "unrecognised" silently produced a non-PIC object
+        # from a PIC build -- the exact class of quiet mismatch this tool
+        # exists to catch.
+        if tok in ("-fPIC", "-fpic"):
+            flags.append("-fPIC")
+            continue
         if tok == "-openmp" or tok == "-xopenmp":
             flags.append("-fopenmp")
             continue

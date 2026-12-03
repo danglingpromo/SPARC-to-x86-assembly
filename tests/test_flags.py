@@ -38,6 +38,22 @@ def test_solaris9_xarch_sets_sparc_mode():
     assert not warns_about(tr, "unrecognised")
 
 
+@pytest.mark.parametrize("spelling", [
+    "-pic", "-PIC", "-KPIC", "-Kpic", "-fPIC", "-fpic",
+])
+def test_every_pic_spelling_reaches_the_x86_build(spelling):
+    """-fPIC/-fpic are gfortran syntax and must not be dropped.
+
+    They are what the tool's own output tells the user to pass, and what a
+    hand-edited Makefile contains. Dropping them as "unrecognised" produced a
+    non-PIC object from a PIC build -- a silent mismatch in a tool whose job is
+    to catch exactly that.
+    """
+    tr = translate(["-g", "-O", spelling, "-DSYSV"])
+    assert "-fPIC" in tr.gfortran_flags
+    assert not warns_about(tr, "unrecognised")
+
+
 @pytest.mark.parametrize("isa,expect", [
     ("v9", "v9"), ("v9a", "v9"), ("v9b", "v9"),
     ("v8plus", "v8plus"), ("v8plusa", "v8plus"), ("v8plusb", "v8plus"),
@@ -127,3 +143,13 @@ def test_fast_mode_differs():
     tr = translate(["-O2"], audit=False)
     assert "-march=native" in joined(tr)
     assert "-ffp-contract=off" not in joined(tr)
+
+
+def test_passthrough_arg_forms_kept():
+    """-I dir / -D NAME=1 as separate tokens must survive, not be dropped."""
+    tr = translate(["-I", "/opt/inc", "-D", "FOO=1", "-U", "BAR"])
+    joined_flags = " ".join(tr.gfortran_flags)
+    assert "/opt/inc" in joined_flags
+    assert "FOO=1" in joined_flags
+    assert "BAR" in joined_flags
+    assert not warns_about(tr, "unrecognised")
