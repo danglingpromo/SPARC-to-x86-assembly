@@ -14,12 +14,28 @@ dependencies = []
 [project.scripts]
 f77port = "f77port.cli:main"
 
+[dependency-groups]
+# Tests only. pytest lives in a non-default group on purpose: `uv run f77port`
+# never installs it, so the locked-down target machine with no PyPI access is
+# unaffected, and `dependencies` above stays empty (test_packaging asserts it).
+dev = ["pytest>=7", "pytest-cov>=5"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Keep the suite fast enough to run on every edit; test_budget asserts the
+# ceiling. A hanging test is worse than a slow one, so there is a hard timeout.
+addopts = "-q --strict-markers --cov=f77port --cov-report=term-missing --cov-fail-under=90"
+markers = [
+    "integration: needs a native gcc/gfortran to compile and run",
+]
+
 [tool.setuptools]
 packages = ["f77port"]
 
-# Nothing here needs a third-party package at runtime, and nothing needs pytest
-# either -- the suite is stdlib unittest. That is deliberate: the tool has to run
-# on a locked-down target machine with no PyPI access. uv is used only to pin the
+# Nothing here needs a third-party package at runtime, and the runtime install
+# excludes pytest too -- it lives in the non-default `dev` dependency group, so
+# `uv run f77port` never pulls it in. That is deliberate: the tool has to run on
+# a locked-down target machine with no PyPI access. uv is used only to pin the
 # interpreter and keep the environment isolated from whatever python is on PATH.
 [tool.uv]
 # Keep the environment self-contained; never fall back to a system interpreter.

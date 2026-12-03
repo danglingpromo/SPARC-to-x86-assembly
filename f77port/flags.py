@@ -110,6 +110,7 @@ def translate(sun_flags: list[str], audit: bool = True) -> FlagTranslation:
     res = FlagTranslation()
     flags: list[str] = []
     seen_opt = False
+    chosen_opt = ""
     it = iter(sun_flags)
     for tok in it:
         # Split "--flag=value" forms.
@@ -119,8 +120,13 @@ def translate(sun_flags: list[str], audit: bool = True) -> FlagTranslation:
             continue
 
         if tok in _OPT_LEVELS:
+            # The Sun level must reach the output. It used to set a flag and
+            # then be discarded, so `-O3` produced the audit default `-O1`
+            # with no warning -- a silent optimisation downgrade in a tool
+            # whose whole job is to be exact about build settings.
             seen_opt = True
-            continue  # level chosen below
+            chosen_opt = _OPT_LEVELS[tok]
+            continue  # applied below
 
         # --- explicit numeric mappings -------------------------------------
         if base in ("-r8",) or tok == "-xtypemap=real:64":
@@ -234,7 +240,7 @@ def translate(sun_flags: list[str], audit: bool = True) -> FlagTranslation:
         # user supplied optimisation overrides the audit default
         if seen_opt:
             out = [f for f in out if not f.startswith("-O")]
-            out.insert(0, "-O1")
+            out.insert(0, chosen_opt)
         # de-duplicate while preserving order
         seen: set[str] = set()
         dedup = []
@@ -249,7 +255,7 @@ def translate(sun_flags: list[str], audit: bool = True) -> FlagTranslation:
                 out.append(f)
         res.gfortran_flags = out
     else:
-        out = ["-O2", "-march=native", "-g", "-std=legacy",
+        out = [chosen_opt or "-O2", "-march=native", "-g", "-std=legacy",
                "-fno-automatic", "-finit-local-zero", "-ffixed-line-length-none"]
         out.extend(flags)
         res.gfortran_flags = out

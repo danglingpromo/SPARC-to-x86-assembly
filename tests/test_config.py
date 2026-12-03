@@ -1,316 +1,159 @@
-import io
+"""Config validation and the CLI commands not covered elsewhere.
+
+Resolution precedence lives in test_config_precedence.py, the general
+subcommands in test_cli_commands.py, and compare/normalize exit codes in
+test_cli.py. What is left here is validation rules and the parts of init/flags
+that read a config file back.
+"""
+
+from __future__ import annotations
+
 import json
-import os
-import pathlib
-import tempfile
-import unittest
-from contextlib import redirect_stdout, redirect_stderr
 
-from f77port import config, cli
-from .support import detached_stdin
+import pytest
+
+from f77port import config
 
 
-class TestConfigFile(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.dir = pathlib.Path(self.tmp.name)
-        self.old_cwd = os.getcwd()
-        os.chdir(self.dir)
-
-    def tearDown(self):
-        os.chdir(self.old_cwd)
-        self.tmp.cleanup()
-
-    def test_validate_minimal(self):
-        """Default is 32-bit: Solaris 9 f77 emits 32-bit without -xarch=v9."""
+class TestValidate:
+    def test_defaults_to_32_bit(self):
+        """Solaris 9 f77 emits 32-bit SPARC when no -xarch is given."""
         cfg = config.validate({})
-        self.assertEqual(cfg["sun_flags"], ["-g", "-O", "-KPIC", "-DSYSV"])
-        self.assertEqual(cfg["sparc_mode"], "v8plus")
-        self.assertEqual(cfg["sparc_bits"], 32)
+        assert cfg["sun_flags"] == ["-g", "-O", "-KPIC", "-DSYSV"]
+        assert cfg["sparc_mode"] == "v8plus"
+        assert cfg["sparc_bits"] == 32
 
-    def test_validate_rejects_bad_mode(self):
-        with self.assertRaises(config.ConfigError):
-            config.validate({"sparc_mode": "v12"})
+    @pytest.mark.parametrize("bad", ["v12", "", None, 9])
+    def test_rejects_unknown_mode(self, bad):
+        with pytest.raises(config.ConfigError, match="sparc_mode"):
+            config.validate({"sparc_mode": bad})
 
-    def test_validate_rejects_v9_32bit(self):
-        with self.assertRaises(config.ConfigError):
-            config.validate({"sparc_mode": "v9", "sparc_bits": 32})
+    @pytest.mark.parametrize("mode,bits", [("v8", 64), ("v8plus", 64),
+                                           ("v9", 32)])
+    def test_rejects_contradictory_word_size(self, mode, bits):
+        with pytest.raises(config.ConfigError, match="implies"):
+            config.validate({"sparc_mode": mode, "sparc_bits": bits})
 
-    def test_validate_derives_bits_from_mode(self):
-        cfg = config.validate({"sparc_mode": "v8"})
-        self.assertEqual(cfg["sparc_bits"], 32)
-        cfg = config.validate({"sparc_mode": "v8plus"})
-        self.assertEqual(cfg["sparc_bits"], 32)
-        cfg = config.validate({"sparc_mode": "v9"})
-        self.assertEqual(cfg["sparc_bits"], 64)
+    @pytest.mark.parametrize("mode,bits", [("v8", 32), ("v8plus", 32),
+                                           ("v9", 64)])
+    def test_bits_derived_from_mode(self, mode, bits):
+        assert config.validate({"sparc_mode": mode})["sparc_bits"] == bits
 
-    def test_validate_rejects_v8_64bit(self):
-        with self.assertRaises(config.ConfigError):
-            config.validate({"sparc_mode": "v8", "sparc_bits": 64})
+    def test_stating_the_implied_word_size_is_accepted(self):
+        """Redundant is not contradictory."""
+        cfg = config.validate({"sparc_mode": "v9", "sparc_bits": 64})
+        assert cfg["sparc_bits"] == 64
 
-    def test_validate_rejects_bad_sun_flags(self):
-        with self.assertRaises(config.ConfigError):
-            config.validate({"sun_flags": "not-a-list"})
-
-    def test_roundtrip(self):
-        p = self.dir / ".f77port.json"
-        cfg = config.validate({"sun_flags": ["-O"], "sparc_mode": "v8"})
-        config.save_config(p, cfg)
-        self.assertTrue(p.is_file())
-        self.assertEqual(config.load_config(p)["sun_flags"], ["-O"])
-
-    def test_find_config_walks_up(self):
-        sub = self.dir / "a" / "b" / "c"
-        sub.mkdir(parents=True)
-        config.save_config(self.dir / ".f77port.json", config.validate({}))
-        self.assertEqual(config.find_config(sub), self.dir / ".f77port.json")
+    @pytest.mark.parametrize("bad", ["not-a-list", ["-g", 3], 7])
+    def test_rejects_non_string_flag_lists(self, bad):
+        with pytest.raises(config.ConfigError, match="sun_flags"):
+            config.validate({"sun_flags": bad})
 
 
-class TestResolutionOrder(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.dir = pathlib.Path(self.tmp.name)
-        os.environ.pop(config.ENV_VAR, None)
-
-    def tearDown(self):
-        os.environ.pop(config.ENV_VAR, None)
-        self.tmp.cleanup()
-
-    def test_explicit_flags_win(self):
-        cfg, src = config.resolve(explicit_flags=["-O"], cwd=self.dir,
-                                  interactive=False)
-        self.assertEqual(cfg["sun_flags"], ["-O"])
-        self.assertEqual(src, "command line")
-
-    def test_preset(self):
-        cfg, src = config.resolve(preset="sc42-nopic", cwd=self.dir,
-                                  interactive=False)
-        self.assertEqual(cfg["sun_flags"], ["-g", "-O", "-DSYSV"])
-        self.assertIn("preset", src)
-
-    def test_env_beats_file(self):
-        config.save_config(self.dir / ".f77port.json",
-                           config.validate({"sun_flags": ["-O2"]}))
-        os.environ[config.ENV_VAR] = "-O -DSYSV"
-        cfg, src = config.resolve(cwd=self.dir, interactive=False)
-        self.assertEqual(cfg["sun_flags"], ["-O", "-DSYSV"])
-        self.assertIn(config.ENV_VAR, src)
-
-    def test_file_used_when_no_env(self):
-        config.save_config(self.dir / ".f77port.json",
-                           config.validate({"sun_flags": ["-O3"]}))
-        cfg, src = config.resolve(cwd=self.dir, interactive=False)
-        self.assertEqual(cfg["sun_flags"], ["-O3"])
-        self.assertTrue(src.endswith(".f77port.json"))
-
-    def test_no_config_noninteractive_errors(self):
-        with self.assertRaises(config.ConfigError):
-            config.resolve(cwd=self.dir, interactive=False)
-
-    def test_explicit_config_path(self):
-        p = self.dir / "custom.json"
-        config.save_config(p, config.validate({"sun_flags": ["-g"]}))
-        cfg, src = config.resolve(config_path=p, cwd=self.dir, interactive=False)
-        self.assertEqual(cfg["sun_flags"], ["-g"])
+@pytest.fixture
+def cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv(config.ENV_VAR, raising=False)
+    return tmp_path
 
 
-def run_cli(argv, cwd=None):
-    out, err = io.StringIO(), io.StringIO()
-    old = os.getcwd()
-    if cwd:
-        os.chdir(cwd)
-    try:
-        # stdin detached: cli.main() runs in-process, so a command that reaches
-        # the interactive flag prompt would otherwise read the terminal and
-        # block forever when the suite is run from a shell.
-        with detached_stdin(), redirect_stdout(out), redirect_stderr(err):
-            try:
-                code = cli.main(argv)
-            except SystemExit as exc:
-                code = exc.code
-    finally:
-        if cwd:
-            os.chdir(old)
-    return code, out.getvalue(), err.getvalue()
+def written(cwd):
+    return json.loads((cwd / config.CONFIG_NAME).read_text())
 
 
-class TestCliCommands(unittest.TestCase):
-    FIX = pathlib.Path(__file__).parent / "fixtures"
+class TestHelp:
+    COMMANDS = ("init", "presets", "explain", "doctor", "flags", "compare",
+                "normalize", "pair", "analyze", "decode", "build-lib")
 
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.dir = pathlib.Path(self.tmp.name)
-        os.environ.pop(config.ENV_VAR, None)
-
-    def tearDown(self):
-        os.environ.pop(config.ENV_VAR, None)
-        self.tmp.cleanup()
-
-    def test_help_lists_all_commands(self):
+    def test_top_level_help_lists_every_command(self, run_cli):
         code, out, _ = run_cli(["--help"])
-        self.assertEqual(code, 0)
-        for cmd in ("init", "presets", "explain", "doctor", "flags",
-                    "compare", "normalize", "pair"):
-            self.assertIn(cmd, out)
+        assert code == 0
+        for cmd in self.COMMANDS:
+            assert cmd in out
 
-    def test_subcommand_help(self):
-        for cmd in ("init", "presets", "explain", "doctor", "flags",
-                    "compare", "normalize", "pair"):
+    def test_every_subcommand_has_usage(self, run_cli):
+        for cmd in self.COMMANDS:
             code, out, _ = run_cli([cmd, "--help"])
-            self.assertEqual(code, 0, f"{cmd} --help failed")
-            self.assertIn("usage:", out)
+            assert code == 0, f"{cmd} --help failed"
+            assert "usage:" in out
 
-    def test_presets(self):
-        code, out, _ = run_cli(["presets"])
-        self.assertEqual(code, 0)
-        self.assertIn("sc42", out)
 
-    def test_explain(self):
-        code, out, _ = run_cli(["explain"])
-        self.assertEqual(code, 0)
-        self.assertIn("variance", out)
-        self.assertIn("fma", out)
+class TestInit:
+    def test_preset_flags_are_written_verbatim(self, run_cli, cwd):
+        code, out, _ = run_cli(["init", "--preset", "sc42"])
+        assert code == 0, out
+        cfg = written(cwd)
+        assert cfg["sun_flags"] == ["-g", "-O", "-KPIC", "-DSYSV"]
 
-    def test_doctor(self):
-        code, out, _ = run_cli(["doctor"])
-        self.assertIn("python", out)
-        # gcc exists in this environment; gfortran may not
-        self.assertIn("gcc", out)
+    def test_solaris9_preset_is_64_bit(self, run_cli, cwd):
+        code, out, _ = run_cli(["init", "--preset", "solaris9"])
+        assert code == 0, out
+        cfg = written(cwd)
+        assert "-xarch=v9" in cfg["sun_flags"]
+        assert (cfg["sparc_mode"], cfg["sparc_bits"]) == ("v9", 64)
 
-    def test_init_from_preset(self):
-        code, out, _ = run_cli(
-            ["init", "--preset", "sc42", "--sparc-mode", "v9"], cwd=self.dir)
-        self.assertEqual(code, 0, out)
-        cfg = json.loads((self.dir / ".f77port.json").read_text())
-        self.assertEqual(cfg["sun_flags"], ["-g", "-O", "-KPIC", "-DSYSV"])
-        self.assertEqual(cfg["sparc_mode"], "v9")
+    @pytest.mark.parametrize("sun,mode,bits", [
+        ("-g -O -KPIC -DSYSV -xarch=v9", "v9", 64),
+        ("-g -O -xarch=v8plus", "v8plus", 32),
+        # No -xarch means 32-bit; defaulting to v9 would misstate the build.
+        ("-g -O", "v8plus", 32),
+    ])
+    def test_word_size_derived_from_xarch(self, run_cli, cwd, sun, mode, bits):
+        code, out, _ = run_cli(["init", f"--sun={sun}"])
+        assert code == 0, out
+        cfg = written(cwd)
+        assert (cfg["sparc_mode"], cfg["sparc_bits"]) == (mode, bits)
 
-    def test_init_solaris9_preset(self):
-        code, out, _ = run_cli(["init", "--preset", "solaris9"], cwd=self.dir)
-        self.assertEqual(code, 0, out)
-        cfg = json.loads((self.dir / ".f77port.json").read_text())
-        self.assertIn("-xarch=v9", cfg["sun_flags"])
-        self.assertEqual(cfg["sparc_mode"], "v9")
-        self.assertEqual(cfg["sparc_bits"], 64)
 
-    def test_init_derives_mode_from_xarch_v9(self):
-        """Solaris 9 on UltraSPARC: -xarch=v9 is the only statement of word size."""
-        code, out, _ = run_cli(
-            ["init", "--sun=-g -O -KPIC -DSYSV -xarch=v9"], cwd=self.dir)
-        self.assertEqual(code, 0, out)
-        cfg = json.loads((self.dir / ".f77port.json").read_text())
-        self.assertEqual(cfg["sparc_mode"], "v9")
-        self.assertEqual(cfg["sparc_bits"], 64)
+class TestFlags:
+    def test_reads_the_config_file(self, run_cli, cwd):
+        run_cli(["init", "--preset", "sc42-nopic"])
+        code, out, _ = run_cli(["flags"])
+        assert code == 0
+        assert "-ffp-contract=off" in out
+        assert "-DSYSV" in out
+        assert "-fPIC" not in out
 
-    def test_init_derives_mode_from_xarch_v8plus(self):
-        """v8plus is 32-bit user code; deriving v9 here would be wrong."""
-        code, out, _ = run_cli(
-            ["init", "--sun=-g -O -xarch=v8plus"], cwd=self.dir)
-        self.assertEqual(code, 0, out)
-        cfg = json.loads((self.dir / ".f77port.json").read_text())
-        self.assertEqual(cfg["sparc_mode"], "v8plus")
-        self.assertEqual(cfg["sparc_bits"], 32)
+    def test_explicit_flags_beat_the_config_file(self, run_cli, cwd):
+        run_cli(["init", "--preset", "sc42"])
+        code, out, _ = run_cli(["flags", "--sun=-O0"])
+        assert code == 0
+        assert "-fPIC" not in out
 
-    def test_init_explicit_mode_beats_xarch(self):
-        code, out, _ = run_cli(
-            ["init", "--sun=-g -O -xarch=v9", "--sparc-mode", "v8"], cwd=self.dir)
-        self.assertEqual(code, 0, out)
-        cfg = json.loads((self.dir / ".f77port.json").read_text())
-        self.assertEqual(cfg["sparc_mode"], "v8")
-        self.assertEqual(cfg["sparc_bits"], 32)
+    def test_audit_summary_explains_the_choices(self, run_cli, cwd):
+        code, out, _ = run_cli(["flags", "--sun=-g -O", "--audit-summary"])
+        assert code == 0
+        assert "SPARC has no FMA" in out
 
-    def test_init_without_xarch_defaults_to_32bit(self):
-        """No -xarch means 32-bit; defaulting to v9 would misstate the build."""
-        code, out, _ = run_cli(["init", "--sun=-g -O"], cwd=self.dir)
-        self.assertEqual(code, 0, out)
-        cfg = json.loads((self.dir / ".f77port.json").read_text())
-        self.assertEqual(cfg["sparc_mode"], "v8plus")
-        self.assertEqual(cfg["sparc_bits"], 32)
+    def test_no_prompt_fails_cleanly(self, run_cli, cwd):
+        code, _, err = run_cli(["flags", "--no-prompt"])
+        assert code == 5
+        assert "configuration error" in err
+        assert "init" in err
 
-    def test_init_refuses_overwrite(self):
-        run_cli(["init", "--preset", "sc42"], cwd=self.dir)
-        code, _, err = run_cli(["init", "--preset", "sc42"], cwd=self.dir)
-        self.assertEqual(code, 5)
-        self.assertIn("already exists", err)
 
-    def test_init_force_overwrites(self):
-        run_cli(["init", "--preset", "sc42"], cwd=self.dir)
-        code, _, _ = run_cli(["init", "--preset", "sc42-nopic", "--force"],
-                             cwd=self.dir)
-        self.assertEqual(code, 0)
-        cfg = json.loads((self.dir / ".f77port.json").read_text())
-        self.assertEqual(cfg["sun_flags"], ["-g", "-O", "-DSYSV"])
-
-    def test_flags_uses_config(self):
-        run_cli(["init", "--preset", "sc42-nopic"], cwd=self.dir)
-        code, out, _ = run_cli(["flags"], cwd=self.dir)
-        self.assertEqual(code, 0)
-        self.assertIn("-ffp-contract=off", out)
-        self.assertIn("-DSYSV", out)
-        self.assertNotIn("-fPIC", out)
-
-    def test_flags_explicit_overrides_config(self):
-        run_cli(["init", "--preset", "sc42"], cwd=self.dir)
-        code, out, _ = run_cli(["flags", "--sun=-O0"], cwd=self.dir)
-        self.assertEqual(code, 0)
-        self.assertIn("-O0", out) if False else None
-        self.assertIn("sun f77 flags", out)
-
-    def test_flags_audit_summary(self):
-        code, out, _ = run_cli(
-            ["flags", "--sun=-g -O", "--audit-summary"], cwd=self.dir)
-        self.assertEqual(code, 0)
-        self.assertIn("SPARC has no FMA", out)
-
-    def test_no_prompt_fails_cleanly(self):
-        code, _, err = run_cli(["flags", "--no-prompt"], cwd=self.dir)
-        self.assertEqual(code, 5)
-        self.assertIn("configuration error", err)
-        self.assertIn("init", err)
-
-    def test_compare_strict_ok(self):
+class TestCompareAndNormalize:
+    def test_compare_json_report(self, run_cli, fixtures_dir, cwd):
         code, out, _ = run_cli(["compare",
-                                str(self.FIX / "sample.sparc.s"),
-                                str(self.FIX / "sample.x86.s"), "--strict"],
-                               cwd=self.dir)
-        self.assertEqual(code, 0, out)
+                                str(fixtures_dir / "sample.sparc.s"),
+                                str(fixtures_dir / "sample.x86.s"), "--json"])
+        assert code == 0
+        # --json appends the machine-readable block after the human report.
+        doc = json.loads(out[out.index("{"):])
+        assert doc["leaks_clean"] is True
+        assert doc["ratio_ok"] is True
 
-    def test_compare_strict_leak(self):
-        code, _, _ = run_cli(["compare",
-                              str(self.FIX / "sample.sparc.s"),
-                              str(self.FIX / "leaky.x86.s"), "--strict"],
-                             cwd=self.dir)
-        self.assertEqual(code, 2)
+    def test_compare_missing_files(self, run_cli, cwd):
+        code, _, err = run_cli(["compare", "nope.s", "nada.s"])
+        assert code == 2
+        assert "not found" in err
 
-    def test_compare_json(self):
-        code, out, _ = run_cli(["compare",
-                                str(self.FIX / "sample.sparc.s"),
-                                str(self.FIX / "sample.x86.s"), "--json"],
-                               cwd=self.dir)
-        self.assertEqual(code, 0)
-        self.assertIn('"leaks_clean": true', out)
-
-    def test_compare_missing_file(self):
-        code, _, err = run_cli(["compare", "nope.s", "nada.s"], cwd=self.dir)
-        self.assertEqual(code, 2)
-        self.assertIn("not found", err)
-
-    def test_normalize_ok(self):
-        out_path = self.dir / "out.s"
-        code, out, _ = run_cli(
-            ["normalize", str(self.FIX / "sample.x86.s"), "-o", str(out_path)],
-            cwd=self.dir)
-        self.assertEqual(code, 0, out)
+    def test_normalize_writes_guarded_assembly(self, run_cli, fixtures_dir,
+                                               cwd):
+        out_path = cwd / "out.s"
+        code, out, _ = run_cli(["normalize",
+                                str(fixtures_dir / "sample.x86.s"),
+                                "-o", str(out_path)])
+        assert code == 0, out
         text = out_path.read_text()
-        self.assertIn("stmxcsr", text)
-        self.assertIn("ldmxcsr", text)
-
-    def test_normalize_refuses_x87(self):
-        code, _, err = run_cli(["normalize", str(self.FIX / "leaky.x86.s")],
-                               cwd=self.dir)
-        self.assertEqual(code, 4)
-        self.assertIn("NOT written", err)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        assert "stmxcsr" in text and "ldmxcsr" in text
