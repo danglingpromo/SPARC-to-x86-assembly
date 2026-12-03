@@ -48,8 +48,12 @@ PRESETS = {
         "note": "Solaris 9 / UltraSPARC v9, unoptimised",
     },
     "solaris9-32": {
-        "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV", "-xarch=v8plus"],
-        "note": "Solaris 9, 32-bit user code on the v9 kernel",
+        # No -xarch means 32-bit. This is the Solaris 9 f77 default and the
+        # configuration the tool is normally pointed at: UltraSPARC v9 hardware
+        # running 32-bit user code. Adding -xarch=v9 here would misrepresent the
+        # reference and change every instruction in the listing.
+        "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV"],
+        "note": "Solaris 9 default: no -xarch, so f77 emits 32-bit SPARC",
     },
     # SC4.2 predates Solaris 9; kept for builds carried forward unchanged.
     "sc42": {
@@ -66,14 +70,14 @@ PRESETS = {
     },
 }
 
-#: The newest preset; what an unknown user is pointed at.
-DEFAULT_PRESET = "solaris9"
+#: What an unknown user is pointed at: 32-bit, like the real Solaris 9 build.
+DEFAULT_PRESET = "solaris9-32"
 
 SPARC_MODES = ("v8", "v8plus", "v9")
 MINIMAL_CONFIG = {
-    "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV", "-xarch=v9"],
-    "sparc_mode": "v9",
-    "sparc_bits": 64,
+    "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV"],
+    "sparc_mode": "v8plus",
+    "sparc_bits": 32,
     "compiler": "gfortran",
     "extra_compiler_flags": [],
 }
@@ -186,7 +190,9 @@ def _interactive_prompt(default_flags: list[str]) -> tuple[dict, list[str]]:
         print("  please enter at least one flag, or a preset name", file=sys.stderr)
 
     while True:
-        hint = flags_mod.translate(flags).sparc_mode or "v9"
+        # No -xarch implies 32-bit: that is what Sun f77 emits by default, and
+        # the configuration this port targets.
+        hint = flags_mod.translate(flags).sparc_mode or "v8plus"
         raw = input(f"SPARC target mode [{hint}] "
                     f"({' / '.join(SPARC_MODES)}): ").strip() or hint
         if raw in SPARC_MODES:
@@ -271,7 +277,7 @@ def resolve(explicit_flags: list[str] | None = None,
     if not interactive:
         raise ConfigError(
             "no Sun f77 flags configured and stdin is not a terminal.\n"
-            f"  Pass --sun=\"-g -O -KPIC -DSYSV -xarch=v9\"\n"
+            f"  Pass --sun=\"-g -O -KPIC -DSYSV\"\n"
             f"  or set ${ENV_VAR}\n"
             f"  or run 'f77port init' to create {CONFIG_NAME}\n"
             f"  or use --preset {DEFAULT_PRESET}")

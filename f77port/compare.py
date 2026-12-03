@@ -237,6 +237,10 @@ class Report:
     sparc_loop: LoopBody | None
     x86_loop: LoopBody | None
     loop_ratios: RatioComparison | None
+    #: True when neither listing yielded a single FP operation. Ratio
+    #: comparison is vacuously "OK" on empty input, so a garbled or non-SPARC
+    #: file would otherwise report a confident PASS on nothing.
+    empty: bool = False
 
     def render(self) -> str:
         out: list[str] = []
@@ -252,6 +256,11 @@ class Report:
             out.append(f"  {k:<9} {self.ratios.sparc.get(k, 0):>6} "
                        f"{self.ratios.x86.get(k, 0):>6}")
         out.append("")
+        if self.empty:
+            out.append("-- WARNING --")
+            out.append("  no FP operations parsed from either listing; every")
+            out.append("  check below passes vacuously and proves nothing.")
+            out.append("")
         out.append("-- ratio check (unroll-invariant) --")
         if self.ratios.ok:
             out.append(f"  OK: worst class-share deviation "
@@ -305,4 +314,5 @@ def build_report(sparc_text: str, x86_text: str) -> Report:
     if s_loop and x_loop:
         loop_ratios = compare_ratios(histogram(s_loop.lines, SPARC),
                                      histogram(x_loop.lines, X86))
-    return Report(sh, xh, leaks, ratios, s_loop, x_loop, loop_ratios)
+    empty = sh.total_fp == 0 and xh.total_fp == 0
+    return Report(sh, xh, leaks, ratios, s_loop, x_loop, loop_ratios, empty)

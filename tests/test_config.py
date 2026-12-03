@@ -22,11 +22,11 @@ class TestConfigFile(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_validate_minimal(self):
+        """Default is 32-bit: Solaris 9 f77 emits 32-bit without -xarch=v9."""
         cfg = config.validate({})
-        self.assertEqual(cfg["sun_flags"],
-                         ["-g", "-O", "-KPIC", "-DSYSV", "-xarch=v9"])
-        self.assertEqual(cfg["sparc_mode"], "v9")
-        self.assertEqual(cfg["sparc_bits"], 64)
+        self.assertEqual(cfg["sun_flags"], ["-g", "-O", "-KPIC", "-DSYSV"])
+        self.assertEqual(cfg["sparc_mode"], "v8plus")
+        self.assertEqual(cfg["sparc_bits"], 32)
 
     def test_validate_rejects_bad_mode(self):
         with self.assertRaises(config.ConfigError):
@@ -219,11 +219,13 @@ class TestCliCommands(unittest.TestCase):
         self.assertEqual(cfg["sparc_mode"], "v8")
         self.assertEqual(cfg["sparc_bits"], 32)
 
-    def test_init_without_xarch_defaults_to_v9(self):
+    def test_init_without_xarch_defaults_to_32bit(self):
+        """No -xarch means 32-bit; defaulting to v9 would misstate the build."""
         code, out, _ = run_cli(["init", "--sun=-g -O"], cwd=self.dir)
         self.assertEqual(code, 0, out)
         cfg = json.loads((self.dir / ".f77port.json").read_text())
-        self.assertEqual(cfg["sparc_mode"], "v9")
+        self.assertEqual(cfg["sparc_mode"], "v8plus")
+        self.assertEqual(cfg["sparc_bits"], 32)
 
     def test_init_refuses_overwrite(self):
         run_cli(["init", "--preset", "sc42"], cwd=self.dir)

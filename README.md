@@ -33,7 +33,7 @@ Inputs in `./cases` (any subset; **`myTest.sparc.s` required**):
 
 | File | Role |
 |---|---|
-| `myTest.sparc.s` | **required** — SPARC reference (`f77 -g -O -KPIC -DSYSV -xarch=v9 -S`) |
+| `myTest.sparc.s` | **required** — SPARC reference (`f77 -g -O -KPIC -DSYSV -S`) |
 | `myTest.x86.f` / `.x86.F` | compiled here if `myTest.x86.s` is absent |
 | `myTest.x86.s` | used as-is if present; never overwritten |
 | `myTest.sparc.f` / `.sparc.F` | informational only |
@@ -59,9 +59,9 @@ Outputs (new files only; existing files are never modified):
 
 ## Rules for an agent
 
-1. **Never invent the Sun flags.** Use `f77port init --preset solaris9` (or
-   `--sun="-g -O -KPIC -DSYSV -xarch=v9"`), then let every command read
-   `.f77port.json`.
+1. **Never invent the Sun flags.** Use `f77port init --preset solaris9-32` (or
+   `--sun="-g -O -KPIC -DSYSV"`), then let every command read `.f77port.json`.
+   With no `-xarch`, Solaris 9 `f77` emits 32-bit SPARC — even on UltraSPARC v9.
 2. **Trust the verdict, but know what it says.** `PASS` = the operation mix
    matches and the normalized assembly passed its verify gate, which is the
    precondition for bit-identity, not a runtime measurement of it. Only
@@ -74,7 +74,7 @@ Outputs (new files only; existing files are never modified):
 ## Other commands
 
 ```sh
-f77port flags --sun="-g -O -KPIC -DSYSV -xarch=v9"  # sun flags -> gfortran audit flags
+f77port flags --sun="-g -O -KPIC -DSYSV"   # sun flags -> gfortran audit flags
 f77port compare a.sparc.s b.x86.s --strict  # ratios, leaks, loop body
 f77port normalize b.x86.s -o b.new.x86.s    # rewrite one listing
 f77port pair foo.f foo.sparc.s --compile    # single file end to end

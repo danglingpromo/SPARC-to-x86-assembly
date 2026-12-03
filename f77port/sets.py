@@ -169,6 +169,14 @@ def _verdict(report: compare.Report) -> tuple[str, list[str], list[str]]:
     problems: list[str] = []
     notes: list[str] = []
 
+    # Checked first: with no FP ops on either side every other check passes
+    # vacuously, so a wrong file, a truncated listing or a non-SPARC dump would
+    # be reported as a confident PASS on nothing at all.
+    if report.empty:
+        problems.append(
+            "no floating-point operations found in either listing -- is this "
+            "really a SPARC object listing plus its x86 counterpart?")
+
     if not report.leaks.clean:
         for k, v in report.leaks.leaks.items():
             problems.append(f"variance op present on x86: {k} x{v}")
@@ -227,11 +235,10 @@ def analyze(directory: pathlib.Path | str,
             f"  The SPARC assembly is the reference and cannot be generated on "
             f"this machine.\n"
             f"  On the Solaris 9 box run:\n"
-            f"    f77 -g -O -KPIC -DSYSV -xarch=v9 -S {name}.f\n"
+            f"    f77 -g -O -KPIC -DSYSV -S {name}.f\n"
             f"  then rename the {name}.s it writes to {name}.sparc.s and copy "
-            f"it here.  Keep the production flags: -xarch=v9 is what makes f77 "
-            f"emit 64-bit UltraSPARC code, and dropping it changes every "
-            f"instruction in the listing.")
+            f"it here.  Use the production flags exactly: with no -xarch, f77 "
+            f"emits 32-bit SPARC, and that word size must match your build.")
 
     # --- 2. x86 listing: use it, or compile it --------------------------
     x86_asm = files.x86_asm
