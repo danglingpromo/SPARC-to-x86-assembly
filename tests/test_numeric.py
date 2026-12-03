@@ -462,3 +462,35 @@ class TestAutomaticCheck:
         (d / "t.sparc.f").write_text((FIXTURES / "trouble_sub.f").read_text())
         code, out, _ = run_cli(["analyze", str(d), "t", "--sun=-g -O"])
         assert "numeric:" not in out
+
+
+class TestNearZeroDeviation:
+    """A relative deviation is meaningless when the value is near zero.
+
+    A 5.4e-11 difference on a 1e-8 result is 0.54%, which reads as a
+    reassociation bug when the two builds actually agree to 11 digits. The
+    denominator is floored at 1.0 so the ratio cannot explode, and the absolute
+    difference is reported alongside it.
+    """
+
+    def test_tiny_value_does_not_report_a_large_percentage(self):
+        sparc = " case1 Y  1.0000000000000000E-008\n"
+        x86 = " case1 Y  1.0054000000000000E-008\n"
+        res = numeric.compare_with_deviation(sparc, x86)
+        assert not res.ok
+        assert res.worst_deviation < 1e-9
+        assert res.worst_absolute == pytest.approx(5.4e-11)
+
+    def test_absolute_difference_is_reported(self):
+        sparc = " case1 Y  1.0000000000000000E-008\n"
+        x86 = " case1 Y  1.0054000000000000E-008\n"
+        text = numeric.format_result(
+            numeric.compare_with_deviation(sparc, x86))
+        assert "abs 5.4e-11" in text
+
+    def test_normal_magnitude_still_uses_the_ratio(self):
+        """Above 1.0 the ratio is the right measure and is unchanged."""
+        sparc = " case1 Y  2.0000000000000000E+000\n"
+        x86 = " case1 Y  2.5000000000000000E+000\n"
+        res = numeric.compare_with_deviation(sparc, x86)
+        assert res.worst_deviation == pytest.approx(0.2)

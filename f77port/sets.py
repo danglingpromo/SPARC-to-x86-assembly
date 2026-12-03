@@ -137,6 +137,63 @@ def discover(directory: pathlib.Path | str, name: str) -> SetFiles:
     return SetFiles(name=name, directory=d, found=found)
 
 
+def discover_all(directory: pathlib.Path | str) -> list[SetFiles]:
+    """Find every set in *directory*, one per Fortran source stem.
+
+    A real archive directory has many routines, not one, and the Makefile
+    compiles all of them. Requiring the user to name each one meant the
+    directory-wide case -- the common case -- was a shell loop they had to
+    write themselves, and a routine they forgot was a routine that silently
+    kept the plain build.
+
+    The stem is taken from the source, so ``NAME.f`` and ``NAME.sparc.f`` both
+    resolve to the set ``NAME``. A stem with no SPARC reference is still
+    returned: ``analyze`` reports the missing reference, which is more useful
+    than the file being invisible.
+    """
+    d = pathlib.Path(directory)
+    if not d.is_absolute():
+        d = d.resolve()
+    if not d.is_dir():
+        raise SetError(f"not a directory: {d}")
+
+    stems: list[str] = []
+    for p in sorted(d.iterdir()):
+        # p.suffix carries the dot, so compare against ".f" not "f".
+        if not p.is_file() or p.suffix not in (".f", ".F", ".f77", ".for"):
+            continue
+        # A generated probe driver is not a library source: it contains a
+        # PROGRAM, so compiling it into the archive is a duplicate main. It
+        # must be excluded before the suffix strip, or "alpha.numprobe.f"
+        # becomes the stem "alpha.numprobe" and gets analysed as a routine.
+        if p.name.endswith((".numprobe.f", ".numprobe.F")):
+            continue
+        stem = p.name
+        for suffix in (".sparc.f", ".sparc.F", ".x86.f", ".x86.F",
+                       ".f", ".F", ".f77", ".for"):
+            if stem.endswith(suffix):
+                stem = stem[:-len(suffix)]
+                break
+        if stem and stem not in stems:
+            stems.append(stem)
+
+    if not stems:
+        raise SetError(f"no Fortran sources in {d}")
+
+    out: list[SetFiles] = []
+    for stem in stems:
+        try:
+            out.append(discover(d, stem))
+        except SetError:
+            # A stem whose only file is, say, NAME.f77 has no set convention
+            # match. Skip it rather than failing the whole directory: the
+            # others are still worth analysing.
+            continue
+    if not out:
+        raise SetError(f"no analysable sets in {d}")
+    return out
+
+
 @dataclass
 class AnalysisResult:
     files: SetFiles

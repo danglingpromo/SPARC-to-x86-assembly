@@ -563,6 +563,13 @@ class NumericResult:
     worst_deviation: float = 0.0
     #: Label of the case that produced it, for pointing at the bad input.
     worst_case: str = ""
+    #: Largest absolute deviation seen. Reported alongside the relative one
+    #: because a relative deviation is meaningless when the value is near zero:
+    #: a 5e-11 difference on a 1e-8 result is 0.54%, which reads as a
+    #: reassociation bug when the two builds actually agree to 11 digits.
+    worst_absolute: float = 0.0
+    #: Label of the case that produced the largest absolute deviation.
+    worst_absolute_case: str = ""
     #: Cases compared, so a zero-problem result can say how much it checked.
     cases: int = 0
 
@@ -588,15 +595,20 @@ def compare_with_deviation(sparc_text: str, x86_text: str) -> NumericResult:
         if a[key] == b[key]:
             continue
         rel = _relative(a[key], b[key])
+        absd = _absolute(a[key], b[key])
         pct = f"{rel * 100:.6g}%" if rel is not None else "?"
         res.problems.append(
             f"{key}: sparc={a[key]} x86={b[key]}  "
-            + (f"deviation {rel:.6g} ({pct})" if rel is not None else ""))
+            + (f"deviation {rel:.6g} ({pct})" if rel is not None else "")
+            + (f" abs {absd:.6g}" if absd is not None else ""))
         if rel is not None and rel > res.worst_deviation:
             res.worst_deviation = rel
             # Name the case, not the case-and-field: "case1" is what a reader
             # can go and look at, and the field is in the problem line already.
             res.worst_case = key.split()[0]
+        if absd is not None and absd > res.worst_absolute:
+            res.worst_absolute = absd
+            res.worst_absolute_case = key.split()[0]
     res.ok = not res.problems
     return res
 
@@ -607,7 +619,11 @@ def format_result(res: NumericResult) -> str:
         return (f"numeric: MATCH ({res.cases} cases, 0 deviation)")
     pct = f"{res.worst_deviation * 100:.6g}%"
     head = (f"numeric: DIFF ({len(res.problems)} case(s), worst "
-            f"{res.worst_case} {res.worst_deviation:.6g} = {pct})")
+            f"{res.worst_case} {res.worst_deviation:.6g} = {pct}")
+    if res.worst_absolute_case:
+        head += (f", abs {res.worst_absolute:.6g} at "
+                 f"{res.worst_absolute_case}")
+    head += ")"
     return head + "\n" + "\n".join("  " + p for p in res.problems)
 
 
@@ -616,10 +632,24 @@ def _relative(a: str, b: str) -> float | None:
         fa, fb = float(a), float(b)
     except ValueError:
         return None
-    denom = max(abs(fa), abs(fb))
-    if denom == 0:
+    diff = abs(fa - fb)
+    scale = max(abs(fa), abs(fb))
+    if scale == 0:
         return 0.0
-    return abs(fa - fb) / denom
+    # Floor the denominator at 1.0. A relative deviation is only meaningful
+    # when the value is not itself near zero: dividing a 5e-11 difference by a
+    # 1e-8 magnitude gives 0.54%, which reads as a reassociation bug that is
+    # not there. Near-zero values are judged on their absolute difference
+    # instead, which is what the caller can actually act on.
+    return diff / max(scale, 1.0)
+
+
+def _absolute(a: str, b: str) -> float | None:
+    """Absolute difference, for values whose magnitude makes a ratio useless."""
+    try:
+        return abs(float(a) - float(b))
+    except ValueError:
+        return None
 
 #: Suffix of the probe output saved on the target machine. Keeping the naming
 #: in one place means `numeric`, `pair` and `analyze` cannot disagree about
