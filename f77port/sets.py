@@ -110,6 +110,18 @@ def discover(directory: pathlib.Path | str, name: str) -> SetFiles:
             if p.is_file():
                 found[f"{side}.{ext}"] = p
 
+    # A plain NAME.f is the x86 source too. The set convention is
+    # NAME.x86.f, but a real project's Makefile compiles NAME.f -- that is the
+    # file the user actually has, and requiring a rename to use --rebuild-x86
+    # meant the flag silently had nothing to build from. Only used when
+    # NAME.x86.f is absent, so the explicit name still wins.
+    if "x86.f" not in found and "x86.F" not in found:
+        for ext in SOURCE_EXTS:
+            p = d / f"{name}.{ext}"
+            if p.is_file():
+                found[f"x86.{ext}"] = p
+                break
+
     if not found:
         # give a useful hint about what we looked for
         want = ", ".join(f"{name}.{s}.{e}" for s in SIDES
@@ -327,6 +339,7 @@ def analyze(directory: pathlib.Path | str,
             sun_flags: list[str] | None = None,
             extra_flags: list[str] | None = None,
             compile_object: bool = False,
+            rebuild_x86: bool = False,
             write: bool = True) -> AnalysisResult:
     """Locate, compare and normalize one set. Never destroys input files."""
     files = discover(directory, name)
@@ -348,7 +361,23 @@ def analyze(directory: pathlib.Path | str,
             f"  and that word size must match your build.")
 
     # --- 2. x86 listing: use it, or compile it --------------------------
+    #
+    # An existing NAME.x86.s is an *input* and is reused as-is. That is the
+    # right default -- a hand-written or previously verified listing must not
+    # be silently replaced -- but it means a flag change has no effect until
+    # the listing is regenerated. `--rebuild-x86` forces that, and it is the
+    # only way `--sun` and `--extra` can reach the x86 side at all.
     x86_asm = files.x86_asm
+    if x86_asm is not None and rebuild_x86:
+        if files.x86_source is None:
+            raise SetError(
+                f"cannot rebuild {x86_asm.name}: no {name}.x86.f/.F in "
+                f"{files.directory}\n"
+                f"  --rebuild-x86 regenerates the listing from Fortran source. "
+                f"Without a source there is nothing to rebuild from, and the "
+                f"existing listing is the only copy -- drop the flag to use "
+                f"it as-is.")
+        x86_asm = None
     if x86_asm is None:
         if files.x86_source is None:
             raise SetError(

@@ -262,3 +262,41 @@ class TestGuardMustNotBeSilentlySkipped:
         assert res.verdict == "PASS", res.problems
         assert not res.guard_missing
         assert "mxcsr" in res.new_asm.read_text()
+
+
+class TestPlainSourceIsTheX86Source:
+    """A real project's Makefile compiles NAME.f, not NAME.x86.f.
+
+    Requiring the set convention meant --rebuild-x86 had nothing to build from
+    on a directory that was otherwise perfectly normal, and the flag silently
+    did nothing. The explicit NAME.x86.f still wins when both exist.
+    """
+
+    def test_plain_f_is_found(self, tmp_path, fixtures_dir):
+        d = tmp_path / "w"
+        d.mkdir()
+        shutil.copy(fixtures_dir / "sample.sparc.s", d / "t.sparc.s")
+        (d / "t.f").write_text((fixtures_dir / "trouble_sub.f").read_text())
+        f = sets.discover(d, "t")
+        assert f.x86_source is not None and f.x86_source.name == "t.f"
+
+    def test_explicit_x86_f_still_wins(self, tmp_path, fixtures_dir):
+        d = tmp_path / "w"
+        d.mkdir()
+        shutil.copy(fixtures_dir / "sample.sparc.s", d / "t.sparc.s")
+        (d / "t.f").write_text((fixtures_dir / "trouble_sub.f").read_text())
+        (d / "t.x86.f").write_text((fixtures_dir / "trouble_sub.f").read_text())
+        assert sets.discover(d, "t").x86_source.name == "t.x86.f"
+
+    @needs_gcc
+    def test_rebuild_x86_uses_the_plain_source(self, tmp_path, fixtures_dir):
+        d = tmp_path / "w"
+        d.mkdir()
+        shutil.copy(fixtures_dir / "sample.sparc.s", d / "t.sparc.s")
+        (d / "t.f").write_text((fixtures_dir / "trouble_sub.f").read_text())
+        res = sets.analyze(d, "t", sun_flags=["-g", "-O", "-KPIC", "-DSYSV"],
+                           extra_flags=["-fno-omit-frame-pointer"],
+                           rebuild_x86=True, write=False)
+        assert res.generated_x86
+        assert not res.guard_missing
+        assert res.verdict == "PASS", res.problems
