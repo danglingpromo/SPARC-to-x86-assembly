@@ -97,6 +97,14 @@ def _parse_line(raw: str, dialect: str, lineno: int) -> Line:
     if stripped.startswith("!") or (dialect == X86 and stripped.startswith("#")):
         return Line(raw, Kind.COMMENT, lineno=lineno)
 
+    # objdump -d disassembly, checked before the label rule because "0:" looks
+    # exactly like a numeric label. Without this the address became the label
+    # and the first instruction byte became the mnemonic.
+    if _OBJDUMP.match(raw):
+        ln = _parse_instr(stripped, dialect, lineno)
+        ln.raw = raw
+        return ln
+
     # Labels may start with '.' (e.g. ".LL2:") -- check before directives.
     m_label = _LABEL_RE.match(raw)
     if m_label and not m_label.group(1).lower() in (
@@ -141,7 +149,26 @@ def _parse_line(raw: str, dialect: str, lineno: int) -> Line:
     return ln
 
 
+#: objdump -d disassembly line:  "  1c:  9d e3 bf a0     save  %sp, -0x60, %sp"
+#: The address and the raw instruction bytes come before the mnemonic. Without
+#: stripping them the parser takes the first hex byte as the opcode, so the
+#: listing appears to contain no recognisable instruction at all -- a disassembly
+#: reported sp=0 and read as "the SPARC file is a log".
+_OBJDUMP = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s+"
+    # instruction bytes, either "9d e3 bf a0" or the 64-bit "9d-e3-bf-a0"
+    r"(?:(?:[0-9a-fA-F]{2}[ -]){1,8}[0-9a-fA-F]{2}\s+)?"
+    r"([A-Za-z][A-Za-z0-9_.]*)"        # mnemonic
+    r"[\s]*(.*)$"                      # operands
+)
+
+
 def _parse_instr(body: str, dialect: str, lineno: int) -> Line:
+    m = _OBJDUMP.match(body)
+    if m:
+        mnemonic, rest = m.group(1), m.group(2)
+        return Line(body, Kind.INSTR, mnemonic=mnemonic.lower(),
+                    operands=_split_operands(rest), lineno=lineno)
     parts = body.split(None, 1)
     mnemonic = parts[0]
     rest = parts[1] if len(parts) > 1 else ""
