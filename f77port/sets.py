@@ -311,11 +311,11 @@ def analyze(directory: pathlib.Path | str,
             f"this machine.\n"
             f"  On the Solaris 9 box run:\n"
             f"    f77 -g -O -KPIC -DSYSV -c {name}.f -o {name}.o\n"
-            f"    objdump -d {name}.o > {name}.sparc.s\n"
-            f"  Sun f77 has no -S (it rejects it), so the listing has to be "
-            f"disassembled from the object.  Use the production flags exactly: "
-            f"with no -xarch, f77 emits 32-bit SPARC, and that word size must "
-            f"match your build.")
+            f"    dis {name}.o > {name}.sparc.s\n"
+            f"  Sun f77 has no -S (it rejects it), and Solaris has no objdump,\n"
+            f"  so the listing is disassembled from the object with dis.  Use the\n"
+            f"  production flags exactly: with no -xarch, f77 emits 32-bit SPARC,\n"
+            f"  and that word size must match your build.")
 
     # --- 2. x86 listing: use it, or compile it --------------------------
     x86_asm = files.x86_asm
@@ -368,7 +368,7 @@ def analyze(directory: pathlib.Path | str,
                     f"listing was found in {files.directory} -- regenerate it "
                     f"on the Solaris machine with "
                     f"'f77 -g -O -KPIC -DSYSV -c {name}.f -o {name}.o' then "
-                    f"'objdump -d {name}.o > {name}.sparc.s' and copy it here")
+                    f"'dis {name}.o > {name}.sparc.s' and copy it here")
 
     # --- 4. normalize ---------------------------------------------------
     norm = norm_mod.normalize(x86_text,
