@@ -48,6 +48,44 @@ PYTHONPATH=/path/to/SPARC-to-x86-assembly python3 -m f77port analyze . myTest \
     --receipt --sun="-g -O -KPIC -DSYSV"
 ```
 
+### Running from your own case directory
+
+`uv run` finds the project by looking at the current directory and its parents, so
+it fails if you have `cd`'d somewhere else:
+
+```
+$ cd ~/cases && uv run f77port ...
+error: Failed to spawn: `f77port`
+  Caused by: No such file or directory (os error 2)
+```
+
+Point it at the project explicitly. `--project` sets where the environment comes
+from while leaving the working directory alone, which is what you want because the
+case directory is passed as `DIR`:
+
+```sh
+REPO=/path/to/SPARC-to-x86-assembly
+cd ~/cases
+uv run --project "$REPO" f77port analyze . myTest --receipt \
+    --sun="-g -O -KPIC -DSYSV"
+```
+
+Everything still lands in `~/cases`, not the repo.
+
+**Do not use `--directory`** for this. It changes the working directory into the
+repo before running, so `.` no longer means your case directory:
+
+```
+$ uv run --directory "$REPO" f77port analyze . myTest ...
+f77port: no files for set 't' in /home/.../SPARC-to-x86-assembly
+```
+
+Or set `UV_PROJECT` once instead of passing the flag every time:
+
+```sh
+export UV_PROJECT=/path/to/SPARC-to-x86-assembly
+```
+
 Set-based, one command:
 
 ```sh
