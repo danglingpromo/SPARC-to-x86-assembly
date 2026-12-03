@@ -8,7 +8,13 @@ A "set" is a group of files sharing a base name and a fixed suffix pattern::
                        (REQUIRED; see the recipe in analyze() below)
     <name>.x86.f       Fortran source for the x86 build (optional)
     <name>.x86.F       preprocessed Fortran source (optional)
+    <name>.f           the same source under its plain name (optional)
     <name>.x86.s       x86-64 assembly (generated if absent)
+
+``<name>.f`` is what a real archive directory has: the Makefile compiles the
+plain name, and the ``.x86.`` infix only exists in test fixtures. It is used as
+the x86 source when ``<name>.x86.f`` is absent, so ``--rebuild-x86`` works on a
+directory that was never renamed to the set convention.
 
 Analysis compares ``<name>.sparc.s`` against the x86 listing, and writes the
 improved version to one name, which is also the one ``build-lib`` consumes::
