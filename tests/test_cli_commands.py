@@ -178,3 +178,37 @@ class TestBuildLib:
                               "--output", str(out_lib)])
         assert rc == 0
         assert out_lib.is_file()
+
+class TestImprove:
+    """One command for the whole chain, with every filename derived."""
+
+    def _set(self, tmp_path, fixtures_dir):
+        d = tmp_path / "w"
+        d.mkdir()
+        (d / "t.sparc.f").write_text((fixtures_dir / "trouble_sub.f").read_text())
+        (d / "t.sparc.s").write_text((fixtures_dir / "sample.sparc.s").read_text())
+        (d / "t.x86.s").write_text((fixtures_dir / "sample.x86.s").read_text())
+        return d
+
+    def test_requires_a_directory(self, run_cli, tmp_path):
+        code, _, err = run_cli(["improve", str(tmp_path / "no"), "t",
+                                "--sun=-g -O"])
+        assert code == 2 and "not a directory" in err
+
+    def test_stages_the_name_build_lib_looks_for(self, run_cli, tmp_path,
+                                                fixtures_dir):
+        d = self._set(tmp_path, fixtures_dir)
+        code, out, err = run_cli(["improve", str(d), "t", "--sun=-g -O"])
+        assert code in (0, 3), out + err
+        assert (d / "t.f77port.s").is_file()
+
+    def test_reports_the_numeric_status_when_there_is_no_reference(
+            self, run_cli, tmp_path, fixtures_dir):
+        d = self._set(tmp_path, fixtures_dir)
+        _, out, _ = run_cli(["improve", str(d), "t", "--sun=-g -O"])
+        assert "numeric" in out
+
+    def test_names_the_next_command(self, run_cli, tmp_path, fixtures_dir):
+        d = self._set(tmp_path, fixtures_dir)
+        _, out, _ = run_cli(["improve", str(d), "t", "--sun=-g -O"])
+        assert "build-lib" in out

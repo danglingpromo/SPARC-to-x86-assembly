@@ -606,6 +606,115 @@ def _stem_of(src) -> str:
     return src.stem
 
 
+# ---------------------------------------------------------------------------
+# improve
+# ---------------------------------------------------------------------------
+
+
+def cmd_improve(args: argparse.Namespace) -> int:
+    """The whole chain for one routine, with every filename derived.
+
+    Deliberately one command rather than four. The steps have an order that
+    matters -- compare before normalizing, normalize before assembling, probe
+    before believing the ratios -- and making the user remember it meant the
+    accuracy check was the one that got skipped.
+    """
+    from . import numeric as num_mod
+    from . import sets as sets_mod
+
+    directory = pathlib.Path(args.directory)
+    name = args.name
+    if not directory.is_dir():
+        print(f"{PROG}: not a directory: {directory}", file=sys.stderr)
+        return 2
+
+    cfg = _resolve_config(args)
+    if cfg is None:
+        return 5
+    compiler_name = args.compiler or cfg.get("compiler", "gfortran")
+
+    print(f"=== {name} ===")
+    try:
+        res = sets_mod.analyze(
+            directory, name, compiler=compiler_name,
+            sun_flags=cfg["sun_flags"],
+            extra_flags=(cfg.get("extra_compiler_flags") or [])
+            + (args.extra or []),
+            write=True)
+    except sets_mod.SetError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 2
+
+    print(sets_mod.render(res))
+
+    # The normalized output goes to NAME.new.x86.s, because that is what
+    # analyze writes and it must never overwrite an input. build-lib looks for
+    # NAME.f77port.s, so stage a copy under that name -- the whole point is
+    # that the assembly which was checked is the assembly that ships.
+    staged = None
+    if res.new_asm is not None:
+        staged = res.new_asm.with_name(f"{name}.f77port.s")
+        staged.write_text(res.new_asm.read_text())
+
+    num_res = None
+    src = res.files.sparc_source
+    if src is not None:
+        ref = num_mod.reference_for(src)
+        if ref.is_file():
+            num_res = num_mod.check(src, ref, compiler_name,
+                                    cases=args.cases)
+        if num_res is not None:
+            print()
+            print(num_mod.format_result(num_res))
+        else:
+            print()
+            print(f"numeric   : not checked -- no reference at {ref.name}")
+            print(f"            make one with: f77port numeric "
+                  f"{directory} {name} --dump-driver")
+
+    print()
+    if res.ok:
+        print(f"verdict   : PASS"
+              + ("" if num_res is None
+                 else ("  numeric match" if num_res.ok
+                      else "  BUT numeric differs")))
+        if staged is not None:
+            print(f"verified  : {staged}")
+            print()
+            print("next:")
+            print(f"  uv run f77port build-lib {directory} "
+                  f"--sun=\"{' '.join(cfg['sun_flags'])}\" --name yourlib")
+            print(f"  (build-lib prefers {staged.name} over recompiling the "
+                  f"Fortran)")
+    else:
+        print("verdict   : FAIL -- nothing was staged for the archive")
+        for problem in res.problems:
+            print(f"  ! {problem}")
+
+    if args.json:
+        import json
+        doc = _analysis_dict(res)
+        doc["staged"] = str(staged) if staged else None
+        if num_res is not None:
+            doc["numeric"] = {
+                "match": num_res.ok,
+                "cases": num_res.cases,
+                "worst_deviation": num_res.worst_deviation,
+                "worst_deviation_pct": num_res.worst_deviation * 100,
+            }
+        print()
+        print(json.dumps(doc, indent=2))
+
+    # A variance leak or a bad input fails. A numeric difference fails too --
+    # it is the accuracy measure, and reporting PASS on differing numbers is
+    # the contradiction this tool keeps having to unlearn.
+    if not res.ok:
+        return 2
+    if num_res is not None and not num_res.ok:
+        return 3
+    return 0
+
+
 def cmd_numeric(args: argparse.Namespace) -> int:
     """Probe a routine with generated inputs and diff the numbers."""
     import pathlib
@@ -750,8 +859,13 @@ def cmd_build_lib(args: argparse.Namespace) -> int:
     extra.extend(args.extra or [])
     fflags = [*extra, *tr.gfortran_flags]
 
+    # Skip the set's SPARC reference source. NAME.sparc.f is the same program as
+# NAME.f, kept so the analysis can see what was compiled on Solaris. Compiling
+# both puts two definitions of every symbol in the archive -- the linker then
+# refuses it as a duplicate, which is a confusing way to learn the rule.
     for_f = sorted(p for p in src_dir.iterdir()
-                   if p.suffix in (".f", ".f77", ".for", ".F"))
+                   if p.suffix in (".f", ".f77", ".for", ".F")
+                   and not p.name.endswith((".sparc.f", ".sparc.F")))
     for_c = sorted(p for p in src_dir.iterdir() if p.suffix == ".c")
     if not for_f and not for_c:
         print(f"{PROG}: no Fortran or C sources in {src_dir}", file=sys.stderr)
@@ -1250,6 +1364,32 @@ outputs:
     sp.add_argument("--json", action="store_true",
                     help="print the result as JSON")
     sp.set_defaults(func=cmd_numeric)
+
+    # -- improve ----------------------------------------------------------
+    sp = sub.add_parser(
+        "improve",
+        help="one command: find the set, compare, normalize, report, probe",
+        description="The whole chain for one routine. Locates the set in DIR "
+                    "from NAME, compiles and compares, writes "
+                    "NAME.f77port.s, reports the numeric deviation when a "
+                    "reference exists, and says what to run next. Equivalent "
+                    "to analyze plus the staging build-lib needs, with the "
+                    "filenames worked out for you.",
+        formatter_class=_Formatter)
+    sp.add_argument("directory", metavar="DIR",
+                    help="directory holding the set")
+    sp.add_argument("name", metavar="NAME",
+                    help="set name, as in NAME.sparc.s / NAME.x86.s")
+    _add_sun_source_opts(sp, long_form=False)
+    sp.add_argument("--compiler", help="Fortran compiler (default gfortran)")
+    sp.add_argument("--extra", nargs="*", metavar="FLAG",
+                    help="extra compiler flags")
+    sp.add_argument("--fast", action="store_true",
+                    help="use the performance flag mapping")
+    sp.add_argument("--cases", type=int, default=0, metavar="N",
+                    help="numeric probe cases (default: cover the cross-product)")
+    sp.add_argument("--json", action="store_true", help="print JSON at the end")
+    sp.set_defaults(func=cmd_improve)
     sp.set_defaults(pair_sun_flags=None)
 
     # make -v/--verbose work after the subcommand too
