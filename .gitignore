@@ -8,6 +8,7 @@ dist/
 *.f77port.s
 *.x86.s
 !tests/fixtures/*.x86.s
+!tests/fixtures/*.f77port.s
 .f77port.json
 
 # Real Sun f77 sources supplied for parser/classifier work. Not part of the

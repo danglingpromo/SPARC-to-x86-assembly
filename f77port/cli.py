@@ -36,7 +36,7 @@ examples:
   # one file end to end: compile, compare, normalize, assemble
   f77port pair foo.f foo.sparc.s --compile
 
-  # a named set: ./cases/myTest.{sparc,x86}.{f,F,s} -> myTest.new.x86.s
+  # a named set: ./cases/myTest.{sparc,x86}.{f,F,s} -> myTest.f77port.s
   f77port analyze ./cases myTest --compile
 
   # comparison only (no gfortran needed)
@@ -647,14 +647,10 @@ def cmd_improve(args: argparse.Namespace) -> int:
 
     print(sets_mod.render(res))
 
-    # The normalized output goes to NAME.new.x86.s, because that is what
-    # analyze writes and it must never overwrite an input. build-lib looks for
-    # NAME.f77port.s, so stage a copy under that name -- the whole point is
-    # that the assembly which was checked is the assembly that ships.
-    staged = None
-    if res.new_asm is not None:
-        staged = res.new_asm.with_name(f"{name}.f77port.s")
-        staged.write_text(res.new_asm.read_text())
+    # analyze already writes NAME.f77port.s, which is the name build-lib
+    # consumes, so there is nothing to stage. Keeping a second copy under a
+    # second name meant one of them could go stale and be built by mistake.
+    staged = res.new_asm
 
     num_res = None
     src = res.files.sparc_source
@@ -1205,7 +1201,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="analyze a named file set: DIR + NAME -> NAME.{sparc,x86}.{f,F,s}",
         description="Locate every file in the set NAME.{sparc,x86}.{f,F,s} inside "
                     "DIR, compare NAME.sparc.s against the x86 listing, and write "
-                    "NAME.new.x86.s (plus NAME.new.x86.o with --compile). "
+                    "NAME.f77port.s (plus NAME.f77port.o with --compile). "
                     "NAME.sparc.s is required: the SPARC reference cannot be "
                     "generated on this machine. Existing files are never modified.",
         epilog="""\
@@ -1224,8 +1220,8 @@ files understood (any subset; NAME.sparc.s is mandatory):
   NAME.x86.f    NAME.x86.F    NAME.x86.s      x86 side (compiled if s absent)
 
 outputs:
-  NAME.new.x86.s   normalized assembly (FMA split, MXCSR guard)
-  NAME.new.x86.o   object, with --compile
+  NAME.f77port.s   normalized assembly (FMA split, MXCSR guard)
+  NAME.f77port.o   object, with --compile
 """,
         formatter_class=_Formatter)
     sp.add_argument("directory", metavar="DIR",
@@ -1238,7 +1234,7 @@ outputs:
     sp.add_argument("--extra", nargs="*", metavar="FLAG",
                     help="extra compiler flags inserted before -S")
     sp.add_argument("--compile", action="store_true",
-                    help="also assemble NAME.new.x86.s into NAME.new.x86.o")
+                    help="also assemble NAME.f77port.s into NAME.f77port.o")
     sp.add_argument("--dry-run", action="store_true",
                     help="analyze and report only; write no files")
     sp.add_argument("--json", action="store_true", help="also print a JSON summary")

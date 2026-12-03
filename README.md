@@ -105,8 +105,8 @@ Outputs (new files only; existing files are never modified):
 
 | File | When |
 |---|---|
-| `myTest.new.x86.s` | normalized assembly, on PASS |
-| `myTest.new.x86.o` | with `--compile` |
+| `myTest.f77port.s` | normalized assembly, on PASS |
+| `myTest.f77port.o` | with `--compile` |
 
 ## Exit codes
 
@@ -114,7 +114,7 @@ Outputs (new files only; existing files are never modified):
 
 | Code | Meaning | Agent action |
 |---|---|---|
-| 0 | PASS | splice `*.new.x86.o` into the build |
+| 0 | PASS | splice `*.f77port.o` into the build |
 | 2 | FAIL (ratios/leaks), unsupported op, or file/set not found | read the `-- problems --` block |
 | 3 | `normalize`/`pair`: unsupported instruction (no guess made) | compile with audit flags instead |
 | 4 | `normalize`/`pair`: verification gate refused to write | do not use any output |
@@ -131,7 +131,7 @@ Outputs (new files only; existing files are never modified):
    `exp/log/sin/pow` may differ by a few ulp, since those are library calls the
    tool does not rewrite. `FAIL` = do not splice.
 3. **Never edit a `.sparc.s`.** It is the ground truth.
-4. **Only write `*.new.x86.*`.** Never overwrite `.x86.s`, `.x86.f` or `.sparc.s`.
+4. **Only write `*.f77port.*`.** Never overwrite `.x86.s`, `.x86.f` or `.sparc.s`.
 5. **Commit per concern** and keep the test suite green (see below).
 
 ## Other commands
@@ -140,7 +140,7 @@ Outputs (new files only; existing files are never modified):
 f77port flags --sun="-g -O -KPIC -DSYSV"   # sun flags -> gfortran audit flags
 f77port compare a.sparc.s b.x86.s --strict  # ratios, leaks, loop body
 f77port compare a.sparc.s b.x86.s --receipt # one line, for relaying by hand
-f77port normalize b.x86.s -o b.new.x86.s    # rewrite one listing
+f77port normalize b.x86.s -o b.f77port.s    # rewrite one listing
 f77port pair foo.f foo.sparc.s --compile    # single file end to end
 f77port doctor                              # is this machine ready?
 f77port explain                             # what a report means

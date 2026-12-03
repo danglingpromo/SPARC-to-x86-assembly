@@ -10,11 +10,15 @@ A "set" is a group of files sharing a base name and a fixed suffix pattern::
     <name>.x86.F       preprocessed Fortran source (optional)
     <name>.x86.s       x86-64 assembly (generated if absent)
 
-Analysis compares ``<name>.sparc.s`` against the x86 listing, and writes improved
-versions with the suffix ``.new.x86.*`` so originals are never destroyed::
+Analysis compares ``<name>.sparc.s`` against the x86 listing, and writes the
+improved version to a single well-known name::
 
-    <name>.new.x86.s   normalized assembly (always written on success)
-    <name>.new.x86.o   assembled object (with --compile)
+    <name>.f77port.s   normalized assembly (always written on success)
+    <name>.f77port.o   assembled object (with --compile)
+
+That is the suffix ``build-lib`` consumes, so the artifact the analysis produced
+is the artifact that ships. One name, no copy between them, and no second file
+that can go stale. An input is still never overwritten: no input carries it.
 
 The SPARC assembly cannot be synthesised here -- there is no SPARC compiler on the
 target -- so a missing ``<name>.sparc.s`` is a hard error that names the command to
@@ -34,7 +38,7 @@ from . import compare, normalize as norm_mod, flags as flags_mod
 SOURCE_EXTS = ("f", "F")
 ASM_EXT = "s"
 SIDES = ("sparc", "x86")
-NEW_TAG = "new.x86"
+NEW_TAG = "f77port"
 
 
 class SetError(RuntimeError):
@@ -73,7 +77,13 @@ class SetFiles:
     # output paths ---------------------------------------------------------
 
     def out(self, ext: str) -> pathlib.Path:
-        """``<name>.new.x86.<ext>`` in the set directory."""
+        """``<name>.f77port.<ext>`` in the set directory.
+
+        The same suffix build-lib looks for, so the file the analysis wrote is
+        the file that gets linked. It was ``.new.x86.`` and then copied under
+        this name; two copies of one artifact is two chances for one of them to
+        be stale.
+        """
         return self.directory / f"{self.name}.{NEW_TAG}.{ext}"
 
     def describe(self) -> str:

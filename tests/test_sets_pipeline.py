@@ -129,14 +129,14 @@ class TestAnalyzePipeline:
         res = sets.analyze(tmp_path, "s", sun_flags=SUN)
         assert res.verdict == "FAIL"
         assert res.new_asm is None
-        assert not list(tmp_path.glob("s.new.*"))
+        assert not list(tmp_path.glob("s.f77port.*"))
 
     def test_dry_run_writes_nothing(self, tmp_path, fixtures_dir):
         shutil.copy(fixtures_dir / "sample.sparc.s", tmp_path / "s.sparc.s")
         shutil.copy(fixtures_dir / "sample.x86.s", tmp_path / "s.x86.s")
         res = sets.analyze(tmp_path, "s", sun_flags=SUN, write=False)
         assert res.new_asm is None
-        assert not list(tmp_path.glob("s.new.*"))
+        assert not list(tmp_path.glob("s.f77port.*"))
 
     def test_x86_source_is_compiled_when_no_listing_exists(self, tmp_path,
                                                            fixtures_dir):
@@ -168,7 +168,7 @@ class TestReceipt:
         shutil.copy(fixtures_dir / "sample.x86.s", tmp_path / "s.x86.s")
         res = sets.analyze(tmp_path, "s", sun_flags=SUN)
         line = sets.receipt(res)
-        assert "out=s.new.x86.s" in line
+        assert "out=s.f77port.s" in line
 
 
 class TestRender:
