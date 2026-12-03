@@ -212,3 +212,50 @@ class TestImprove:
         d = self._set(tmp_path, fixtures_dir)
         _, out, _ = run_cli(["improve", str(d), "t", "--sun=-g -O"])
         assert "build-lib" in out
+
+
+class TestDialectCommand:
+    """Say whether a listing is SPARC or x86-64 before comparing anything.
+
+    A file named .sparc.s that is actually x86 makes every ratio meaningless,
+    and the report then blames the arithmetic. Naming the dialect first turns a
+    long detour into a one-line answer.
+    """
+
+    def test_sparc_listing(self, fixtures_dir, run_cli):
+        code, out, _ = run_cli(["dialect", str(fixtures_dir / "sample.sparc.s")])
+        assert code == 0
+        assert "sparc" in out
+        assert "x86   registers: 0" in out
+
+    def test_x86_listing(self, fixtures_dir, run_cli):
+        code, out, _ = run_cli(["dialect", str(fixtures_dir / "sample.x86.s")])
+        assert code == 0
+        assert "x86" in out
+        assert "sparc registers: 0" in out
+
+    def test_fortran_source_is_not_a_listing(self, fixtures_dir, run_cli):
+        code, out, _ = run_cli(["dialect", str(fixtures_dir / "trouble_sub.f")])
+        assert code == 2
+        assert "not a listing (Fortran source)" in out
+
+    def test_missing_file_is_an_error(self, tmp_path, run_cli):
+        code, _, err = run_cli(["dialect", str(tmp_path / "nope.s")])
+        assert code == 2
+        assert "file not found" in err
+
+    def test_empty_file_is_an_error(self, tmp_path, run_cli):
+        p = tmp_path / "empty.s"
+        p.write_text("")
+        code, _, err = run_cli(["dialect", str(p)])
+        assert code == 2
+        assert "empty file" in err
+
+    def test_json(self, fixtures_dir, run_cli):
+        import json
+        code, out, _ = run_cli(["dialect", str(fixtures_dir / "sample.sparc.s"),
+                                "--json"])
+        assert code == 0
+        doc = json.loads(out)
+        assert doc["dialect"] == "sparc"
+        assert doc["x86_registers"] == 0
