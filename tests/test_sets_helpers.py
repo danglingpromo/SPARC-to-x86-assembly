@@ -20,9 +20,16 @@ class TestVerdict:
             ratios=SimpleNamespace(ok=True, only_in_sparc=[], only_in_x86=[],
                                    worst_deviation=0.0, deviations={}),
             sparc_loop=object(), x86_loop=object(),
+            loop_ratios=None, loop_trusted=False,
         )
         base.update(kw)
-        return SimpleNamespace(**base)
+        ns = SimpleNamespace(**base)
+        # Bind the real properties instead of restating their formulas, so this
+        # stand-in cannot drift from Report's definition of success.
+        from f77port import compare
+        ns.loop_verdict_fails = compare.Report.loop_verdict_fails.fget(ns)
+        ns.ok = compare.Report.ok.fget(ns)
+        return ns
 
     def test_clean_report_passes(self):
         verdict, notes, problems = sets._verdict(self._report())

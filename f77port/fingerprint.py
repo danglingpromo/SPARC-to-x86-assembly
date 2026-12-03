@@ -145,9 +145,9 @@ def _verdict_of(rep) -> str:
         return "unknown"
     if getattr(rep, "empty", False):
         return "EMPTY"
-    if rep.ratios.ok and rep.leaks.clean:
-        return "PASS"
-    return "FAIL"
+    # Report.ok is the one definition of success; it already accounts for a
+    # trusted loop-body check that failed under a passing whole-file ratio.
+    return "PASS" if getattr(rep, "ok", False) else "FAIL"
 
 
 def _first_token_bucket(rep) -> int:
