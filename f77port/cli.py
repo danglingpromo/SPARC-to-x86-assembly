@@ -484,6 +484,32 @@ def cmd_pair(args: argparse.Namespace) -> int:
     rep = compare.build_report(sparc_asm.read_text(), out_asm.read_text())
     print(rep.render())
 
+    # The comparison verdict must gate the write. It used to be printed and then
+    # ignored: a FAIL on the SPARC side still produced a .new.x86.o, so the
+    # caller ended up with a valid-looking object that had never been checked
+    # against anything. That is the worst possible outcome -- the artifact
+    # exists, the exit code is non-zero, and it is easy to pick up the object
+    # and ignore the code.
+    if not (rep.ratios.ok and rep.leaks.clean and not rep.empty):
+        print(f"\n{PROG}: comparison failed; normalized output NOT written:",
+              file=sys.stderr)
+        if rep.empty:
+            print(f"  - no floating-point operations found in either listing",
+                  file=sys.stderr)
+        for k, v in rep.leaks.leaks.items():
+            print(f"  - variance op present on x86: {k} x{v}", file=sys.stderr)
+        if rep.ratios.only_in_sparc:
+            print("  - FP classes only on SPARC side: "
+                  + ", ".join(rep.ratios.only_in_sparc), file=sys.stderr)
+        if rep.ratios.only_in_x86:
+            print("  - FP classes only on x86 side: "
+                  + ", ".join(rep.ratios.only_in_x86), file=sys.stderr)
+        if rep.ratios.worst_deviation > 0.25:
+            worst = max(rep.ratios.deviations.items(), key=lambda kv: kv[1])
+            print(f"  - class {worst[0]} share differs by {worst[1]:.3f}",
+                  file=sys.stderr)
+        return 4
+
     res = norm_mod.normalize(out_asm.read_text(),
                              expand_fmas=not args.no_fma,
                              add_guard=not args.no_guard,

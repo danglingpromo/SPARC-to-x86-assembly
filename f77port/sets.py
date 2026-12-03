@@ -293,6 +293,34 @@ def analyze(directory: pathlib.Path | str,
             res.diffs[key] = (b, a)
 
     # --- 5. write outputs ----------------------------------------------
+    #
+    # The verdict must be decided *before* anything is written. It used to be
+    # computed after the write, so a FAIL still produced a .new.x86.s and a
+    # .new.x86.o: the caller got a valid-looking object that had never been
+    # checked against anything, next to a non-zero exit code. That is the worst
+    # combination -- the artifact exists and it is easy to pick it up and ignore
+    # the code.
+    res.verdict = "PASS" if (res.report.ratios.ok and res.report.leaks.clean
+                             and not res.report.empty) else "FAIL"
+    if res.verdict != "PASS":
+        if res.report.empty:
+            res.problems.append(
+                "no floating-point operations found in either listing")
+        for k, v in res.report.leaks.leaks.items():
+            res.problems.append(f"variance op present on x86: {k} x{v}")
+        if res.report.ratios.only_in_sparc:
+            res.problems.append("FP classes only on SPARC side: "
+                                + ", ".join(res.report.ratios.only_in_sparc))
+        if res.report.ratios.only_in_x86:
+            res.problems.append("FP classes only on x86 side: "
+                                + ", ".join(res.report.ratios.only_in_x86))
+        if res.report.ratios.worst_deviation > 0.25:
+            worst = max(res.report.ratios.deviations.items(),
+                        key=lambda kv: kv[1])
+            res.problems.append(
+                f"class {worst[0]} share differs by {worst[1]:.3f}")
+        return res
+
     if write:
         header = HEADER.format(name=name,
                                sparc=files.sparc_asm.name,
