@@ -964,6 +964,10 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             sun_flags=cfg["sun_flags"],
             extra_flags=(cfg.get("extra_compiler_flags") or []) + (args.extra or []),
             compile_object=args.compile,
+            # getattr: a caller that builds its own Namespace (the tests do)
+            # has no reason to know about a flag added later, and a missing
+            # attribute should mean "off", not an AttributeError.
+            rebuild_x86=getattr(args, "rebuild_x86", False),
             write=not args.dry_run,
         )
     except sets_mod.SetError as exc:
@@ -1380,7 +1384,15 @@ outputs:
     _add_sun_source_opts(sp, long_form=False)
     sp.add_argument("--compiler", help="Fortran compiler (default gfortran)")
     sp.add_argument("--extra", nargs="*", metavar="FLAG",
-                    help="extra compiler flags")
+                    help="extra compiler flags, passed to the x86 build "
+                         "verbatim -- this is where gfortran-only flags go "
+                         "(-fno-omit-frame-pointer), since --sun is the Sun "
+                         "flag list and drops anything Sun f77 does not know")
+    sp.add_argument("--rebuild-x86", action="store_true",
+                    help="regenerate NAME.x86.s from NAME.x86.f/.F with the "
+                         "current flags instead of reusing the existing "
+                         "listing; without this a flag change has no effect "
+                         "on the x86 side")
     sp.add_argument("--fast", action="store_true",
                     help="use the performance flag mapping")
     sp.add_argument("--cases", type=int, default=0, metavar="N",
