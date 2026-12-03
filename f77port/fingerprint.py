@@ -4,18 +4,23 @@ The target machine is air-gapped from the development machine: assembly cannot
 be copied back, but a short code can be typed. This module packs the facts that
 drive a diagnosis into 24 characters and unpacks them again.
 
-Why 24 and not 28: the code has to survive being read off one screen and typed
-into another by a human. Crockford base32 drops I, L, O and U, so the four
-characters most often confused with 1, 1, 0 and V cannot appear. Lowercase is
-accepted on input and normalised, and the dashes are cosmetic -- they group the
-code into six quads for reading aloud, and are stripped before decoding.
+Why 28 and not 20: the first layout dropped the single most actionable field in
+the receipt -- the ``(fcom)`` in ``dev=0.077(fcom)``, which names *which* class
+diverged. A code that says "something is off by 0.077" is much less useful than
+one that says "fcom is off by 0.077". Four bits for the class and eight for the
+loop-body deviation cost eight characters and buy the diagnosis.
+
+Crockford base32 drops I, L, O and U, so the four characters most often
+confused with 1, 1, 0 and V cannot appear. Lowercase is accepted on input and
+normalised, and the dashes are cosmetic -- they group the code into quads for
+reading aloud, and are stripped before decoding.
 
 The encoding is lossy in the numbers (totals cap at 255, deviations quantise to
 1/255) and lossless in the diagnosis (verdict, which side is broken, which
-classes leaked). The diagnosis is what a reader acts on; the exact totals are
-not.
+classes leaked, which class diverged). The diagnosis is what a reader acts on;
+the exact totals are not.
 
-Layout (15 bytes, big-endian), packed into 24 base32 chars:
+Layout (14 bytes, big-endian), packed into 23 base32 chars:
 
     byte 0      verdict(2) empty_side(2) build_log(2) swapped(2)
     byte 1      wrong_lang(2) binary(2) flags(4)
@@ -23,10 +28,12 @@ Layout (15 bytes, big-endian), packed into 24 base32 chars:
     byte 3      worst_deviation (0..255)
     byte 4      sparc_total (capped 255)
     byte 5      x86_total   (capped 255)
-    bytes 6-7   classes only on the SPARC side
-    bytes 8-9   classes only on the x86 side
-    byte 10     checksum (sum of bytes 0-9, mod 256)
-    byte 11     version (high nibble) | 0 (low nibble)
+    byte 6      worst_class (4 bits, 15 = none)
+    byte 7      loop_deviation (0..255)
+    bytes 8-9   classes only on the SPARC side
+    bytes 10-11 classes only on the x86 side
+    byte 12     checksum (sum of bytes 0-11, mod 256)
+    byte 13     version (high nibble) | 0 (low nibble)
 
 The set of classes present on the SPARC side is not stored: it is exactly
 only_in_sparc plus whatever the x86 side also has, so it is derivable and
@@ -63,9 +70,13 @@ _SWAPPED_R = {v: k for k, v in _SWAPPED.items()}
 _LOOP = {None: 0, True: 1, False: 2}
 _LOOP_R = {v: k for k, v in _LOOP.items()}
 
-_STRUCT = struct.Struct(">BBBBBBHHBB")
-_NBYTES = _STRUCT.size          # 12
-_NCHARS = 20                    # ceil(12 * 8 / 5)
+_STRUCT = struct.Struct(">BBBBBBBBHHBB")
+_NBYTES = _STRUCT.size          # 14
+_NCHARS = 23                    # ceil(14 * 8 / 5)
+_PAD = _NCHARS * 5 - _NBYTES * 8    # 3
+
+#: Sentinel for "no class diverged" in the 4-bit worst_class field.
+_NO_CLASS = 15
 
 
 def _mask(names) -> int:
@@ -97,10 +108,29 @@ def _verdict_of(rep) -> str:
     return "FAIL"
 
 
+def _worst_class(rep) -> int:
+    """Index of the class with the largest share deviation, or _NO_CLASS.
+
+    ``deviations`` is keyed by the lowercase class value ("fcom"), while
+    CLASS_ORDER holds the enum names ("FCOM"). Comparing them directly always
+    missed, so every code reported worst_class as none -- the one field the
+    expanded layout was added to carry.
+    """
+    if rep is None:
+        return _NO_CLASS
+    devs = getattr(rep.ratios, "deviations", None) or {}
+    if not devs:
+        return _NO_CLASS
+    name = max(devs.items(), key=lambda kv: kv[1])[0].upper()
+    if name not in CLASS_ORDER:
+        return _NO_CLASS
+    return CLASS_ORDER.index(name)
+
+
 def _to_b32(raw: bytes) -> str:
     """Big-endian bit packing, 5 bits per character, zero padded on the right."""
     n = int.from_bytes(raw, "big")
-    n <<= (_NCHARS * 5 - len(raw) * 8)      # pad to a whole number of chars
+    n <<= _PAD
     out = []
     for i in range(_NCHARS - 1, -1, -1):
         out.append(_ALPHABET[(n >> (i * 5)) & 0x1F])
@@ -111,25 +141,25 @@ def _from_b32(text: str) -> bytes:
     n = 0
     for ch in text:
         n = (n << 5) | _DECODE[ch]
-    n >>= (_NCHARS * 5 - _NBYTES * 8)       # drop the padding bits
+    n >>= _PAD
     return n.to_bytes(_NBYTES, "big")
 
 
 def _check_padding(text: str) -> None:
     """Reject a code whose padding bits are not zero.
 
-    12 bytes is 96 bits; 20 characters is 100 bits, so the last character
-    carries one real bit and four padding bits. Without this check a typo in
-    the final character is invisible: 80% of the possible wrong values decode
+    14 bytes is 112 bits; 23 characters is 115 bits, so the last character
+    carries two real bits and three padding bits. Without this check a typo in
+    the final character is invisible: 87.5% of the possible wrong values decode
     to the same payload, and the checksum cannot see them because it is
-    computed over the bytes, not the characters. Measured: changing the last
-    character of a valid code from 0 to 1 decoded cleanly to the same report.
+    computed over the bytes, not the characters. Measured on the 20-character
+    layout: changing the last character of a valid code from 0 to 1 decoded
+    cleanly to the same report.
     """
     n = 0
     for ch in text:
         n = (n << 5) | _DECODE[ch]
-    pad = _NCHARS * 5 - _NBYTES * 8
-    if n & ((1 << pad) - 1):
+    if n & ((1 << _PAD) - 1):
         raise ValueError(
             "fingerprint has non-zero padding bits -- the last character is "
             "wrong (typo?)")
@@ -173,12 +203,18 @@ def encode(rep, verdict: str | None = None) -> str:
     sp = _cap(rep.ratios.sparc_total if rep is not None else 0)
     xb = _cap(rep.ratios.x86_total if rep is not None else 0)
 
+    b6 = _worst_class(rep)
+
+    loop_dev = 0
+    if lr is not None:
+        loop_dev = min(255, max(0, int(round(lr.worst_deviation * 255))))
+
     only_s = _mask(getattr(rep.ratios, "only_in_sparc", ())
                    if rep is not None else ())
     only_x = _mask(getattr(rep.ratios, "only_in_x86", ())
                    if rep is not None else ())
 
-    body = (bytes((b0, b1, b2, dev, sp, xb))
+    body = (bytes((b0, b1, b2, dev, sp, xb, b6, loop_dev))
             + struct.pack(">HH", only_s, only_x))
     chk = sum(body) & 0xFF
     raw = body + bytes((chk, VERSION << 4))
@@ -198,11 +234,12 @@ def decode(code: str) -> dict:
         raise ValueError(f"fingerprint has invalid characters: {''.join(bad)}")
     _check_padding(h)
     raw = _from_b32(h)
-    b0, b1, b2, dev, sp, xb, only_s, only_x, chk, ver = _STRUCT.unpack(raw)
+    (b0, b1, b2, dev, sp, xb, b6, loop_dev,
+     only_s, only_x, chk, ver) = _STRUCT.unpack(raw)
     ver >>= 4
     if ver != VERSION:
         raise ValueError(f"fingerprint version {ver}, expected {VERSION}")
-    if (sum(raw[:10]) & 0xFF) != chk:
+    if (sum(raw[:12]) & 0xFF) != chk:
         raise ValueError("fingerprint checksum mismatch (typo?)")
     return {
         "verdict": _VERDICT_R.get(b0 & 3, "unknown"),
@@ -220,6 +257,8 @@ def decode(code: str) -> dict:
         "worst_deviation": dev / 255.0,
         "sparc_total": sp,
         "x86_total": xb,
+        "worst_class": (CLASS_ORDER[b6] if b6 < len(CLASS_ORDER) else ""),
+        "loop_deviation": loop_dev / 255.0,
         "only_in_sparc": _unmask(only_s),
         "only_in_x86": _unmask(only_x),
     }
@@ -246,8 +285,12 @@ def describe(code: str) -> str:
     if d["only_in_x86"]:
         parts.append("only-x86=" + ",".join(d["only_in_x86"]))
     parts.append(f"sp={d['sparc_total']} x86={d['x86_total']}")
-    parts.append(f"dev={d['worst_deviation']:.3f}")
+    dev = f"dev={d['worst_deviation']:.3f}"
+    if d["worst_class"]:
+        dev += f"({d['worst_class'].lower()})"
+    parts.append(dev)
     parts.append(f"unf={d['unroll_factor']:.2f}")
     if d["loop_ratio_ok"] is not None:
         parts.append("loop=" + ("ok" if d["loop_ratio_ok"] else "fail"))
+        parts.append(f"loopdev={d['loop_deviation']:.3f}")
     return " ".join(parts)
