@@ -31,7 +31,7 @@ examples:
   f77port init --preset solaris9
 
   # what sun flags did this compiler use? (prints gfortran equivalents)
-  f77port flags --sun="-g -O -KPIC -DSYSV -xarch=v9"
+  f77port flags --sun="-g -O -KPIC -DSYSV"
 
   # one file end to end: compile, compare, normalize, assemble
   f77port pair foo.f foo.sparc.s --compile
@@ -589,7 +589,7 @@ def _add_sun_source_opts(sp: argparse.ArgumentParser, *, long_form: bool) -> Non
     """Options controlling how the Sun f77 flags are obtained."""
     sp.add_argument("--sun", dest="flag_string", action="append", metavar="FLAGS",
                     help='Sun f77 flags as one quoted string, '
-                         'e.g. --sun="-g -O -KPIC -DSYSV -xarch=v9"')
+                         'e.g. --sun="-g -O -KPIC -DSYSV"')
     sp.add_argument("--preset", metavar="NAME",
                     help=f"use a known preset ({', '.join(config_mod.PRESETS)})")
     sp.add_argument("--config", metavar="FILE",
@@ -620,7 +620,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--preset", metavar="NAME",
                     help=f"start from a known preset ({', '.join(config_mod.PRESETS)})")
     sp.add_argument("--sun", metavar="FLAGS",
-                    help='Sun f77 flags, e.g. --sun="-g -O -KPIC -DSYSV -xarch=v9"')
+                    help='Sun f77 flags, e.g. --sun="-g -O -KPIC -DSYSV"')
     sp.add_argument("--sparc-mode", choices=config_mod.SPARC_MODES,
                     help="SPARC target mode (v8=32-bit, v9=64-bit)")
     sp.add_argument("--compiler", help="Fortran compiler to use (default gfortran)")

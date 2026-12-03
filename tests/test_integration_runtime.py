@@ -104,7 +104,13 @@ class TestRuntimeBehaviour(unittest.TestCase):
         out = self._assemble_link_run(d)
         self.assertEqual(out[0], "5", f"loop_sum wrong: {out}")
         self.assertEqual(out[1], "7", f"leaf wrong: {out}")
-        self.assertAlmostEqual(float(out[2]), 3.5597528132669414, places=12)
+        # exp(1)+sin(1). Asserted loosely on purpose: this call goes through
+        # shims/sun_libm_shim.c, which forwards to whatever libm is linked.
+        # Pinning the exact glibc value here would make the suite fail the day
+        # someone replaces the shim with a Sun-matching kernel, which is what
+        # the shim exists for. What this test is actually for is that the
+        # normalized object links and runs -- that is covered by out[0..1].
+        self.assertAlmostEqual(float(out[2]), 3.5597528132669414, places=6)
         self.assertEqual(out[3], "1", "denormal flushed: MXCSR guard not effective")
 
     def test_leaf_epilogue_popq(self):

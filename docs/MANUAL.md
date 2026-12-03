@@ -19,18 +19,22 @@ produced the shipped binaries. Sun's `-S` writes `foo.s` next to `foo.f`, so mov
 it:
 
 ```sh
-f77 -g -O -KPIC -DSYSV -xarch=v9 -S foo.f && mv foo.s foo.sparc.s
+f77 -g -O -KPIC -DSYSV -S foo.f && mv foo.s foo.sparc.s
 ```
 
-`-xarch=v9` is not optional. It is what makes `f77` emit 64-bit UltraSPARC code;
-drop it and the compiler silently targets 32-bit SPARC, which changes every
-instruction and most of the ABI. `f77port init` reads it out of the flag list and
-records `sparc_mode` accordingly.
+**Copy the production flags exactly — this is the one thing the tool cannot
+verify for you.** With no `-xarch`, Solaris 9 `f77` emits **32-bit** SPARC even on
+UltraSPARC v9 hardware, so an UltraSPARC box does not imply 64-bit code.
+`-xarch=v9` is what selects 64-bit instead. The word size changes every
+instruction and most of the ABI, and the tool has no way to detect a mismatch from
+the listing text alone.
 
-32-bit `-xarch=v8plus` builds are supported — it is the flag, not the CPU, that
-decides. `v8plus` is 32-bit user code on a v9 kernel, so pointers are 32-bit even
-though the hardware is 64-bit; the tool records that and does not assume v9 just
-because the machine is an UltraSPARC.
+`f77port init` derives `sparc_mode` from `-xarch` when it is present, and records
+`v8plus` (32-bit) when it is absent. That matches the usual Solaris 9 build. If
+your Makefile does pass `-xarch=something`, pass the same thing here.
+
+`v8plus` is 32-bit user code on a v9 kernel: pointers are 32-bit even though the
+hardware is 64-bit.
 
 Use the production build's flags. `-O` and `-O2` select different instructions but
 the same arithmetic. `-fast` does not, and `f77port flags` says so:
@@ -105,7 +109,7 @@ is C.
 
 ## 5. Flags
 
-`f77port flags --sun="-g -O -KPIC -DSYSV -xarch=v9"` produces the audit set. It is the only
+`f77port flags --sun="-g -O -KPIC -DSYSV"` produces the audit set. It is the only
 set under which the tool's guarantee is reachable:
 
 ```make

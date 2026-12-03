@@ -16,8 +16,8 @@ f77port doctor                       # confirm gfortran + audit flags work
 
 ```json
 {
-  "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV", "-xarch=v9"],
-  "sparc_mode": "v9",
+  "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV"],
+  "sparc_mode": "v8plus",
   "compiler": "gfortran",
   "extra_compiler_flags": []
 }

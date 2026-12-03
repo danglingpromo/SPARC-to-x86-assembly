@@ -139,5 +139,30 @@ class TestBranchDelaySlot(unittest.TestCase):
                         f"driver-loop verdict: {rep.loop_ratios}")
 
 
+class TestVacuousInput(unittest.TestCase):
+    """Empty or unparsable input must not look like a pass.
+
+    Ratio and leak checks are both vacuously satisfied by zero operations, so
+    before this guard a truncated file, a wrong file, or a non-SPARC dump
+    produced a confident PASS on nothing.
+    """
+
+    def test_empty_listings_flagged(self):
+        rep = compare.build_report("", "")
+        self.assertTrue(rep.empty)
+        self.assertIn("WARNING", rep.render())
+
+    def test_garbage_listings_flagged(self):
+        rep = compare.build_report("not asm at all\n", "still not asm\n")
+        self.assertTrue(rep.empty)
+
+    def test_normal_listing_not_flagged(self):
+        rep = compare.build_report(
+            (FIX / "sample.sparc.s").read_text(),
+            (FIX / "sample.x86.s").read_text())
+        self.assertFalse(rep.empty)
+        self.assertNotIn("WARNING", rep.render())
+
+
 if __name__ == "__main__":
     unittest.main()

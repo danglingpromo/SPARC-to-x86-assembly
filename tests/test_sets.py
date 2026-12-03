@@ -115,8 +115,11 @@ class TestAnalyze(unittest.TestCase):
             sets.analyze(self.dir, "myTest")
         msg = str(cm.exception)
         self.assertIn("missing myTest.sparc.s", msg)
-        self.assertIn("f77 -g -O -KPIC -DSYSV -xarch=v9 -S", msg)
+        self.assertIn("f77 -g -O -KPIC -DSYSV -S", msg)
         self.assertIn("Solaris 9", msg)
+        # The recipe must not claim -xarch=v9: the target build has none, and
+        # adding it would produce a reference with a different word size.
+        self.assertNotIn("-xarch=v9", msg)
 
     def test_missing_both_x86_forms_errors(self):
         (self.dir / "myTest.sparc.s").write_text(SPARC_FIXTURE.read_text())
