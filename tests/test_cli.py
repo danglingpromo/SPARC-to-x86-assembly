@@ -4,13 +4,16 @@ import unittest
 from contextlib import redirect_stdout, redirect_stderr
 
 from f77port import cli
+from .support import detached_stdin
 
 FIX = pathlib.Path(__file__).parent / "fixtures"
 
 
 def run_cli(argv):
     out, err = io.StringIO(), io.StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
+    # stdin detached: cli.main() runs in-process, so a command that reaches the
+    # interactive flag prompt would otherwise read the terminal and hang.
+    with detached_stdin(), redirect_stdout(out), redirect_stderr(err):
         try:
             code = cli.main(argv)
         except SystemExit as exc:  # argparse errors

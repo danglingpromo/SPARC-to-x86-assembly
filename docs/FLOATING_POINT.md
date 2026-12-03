@@ -2,13 +2,18 @@
 
 Everything the tool does exists to satisfy this one-page contract.
 
+The goal is **the closest match to the original decimal results that the
+arithmetic allows**. Bit-identity is the best case, not the definition of success:
+where it is unreachable (§1.1), the contract is a bounded ulp difference and the
+tool says so rather than calling it a failure.
+
 ---
 
-## 1. The contract
+## 1. What must match, and how closely
 
 | Operation | Requirement between SPARC reference and x86 build |
 |---|---|
-| `+ - * /` on `REAL`/`DOUBLE PRECISION` | **bit-identical** |
+| `+ - * /` on `REAL`/`DOUBLE PRECISION` | **bit-identical** with the audit flags |
 | `SQRT` | **bit-identical** (IEEE correctly-rounded on both) |
 | integer ↔ float conversion, `INT()`, `NINT()` | bit-identical |
 | `EXP`, `LOG`, `SIN`, `COS`, `TAN`, `ASIN`, `ACOS`, `ATAN2`, `**` (non-integer) | within a documented few-ulp tolerance (target: ≤1e-13 relative, well inside 1e-6 absolute for the program's outputs) |
@@ -16,6 +21,21 @@ Everything the tool does exists to satisfy this one-page contract.
 
 If the first four rows are bit-identical and only the transcendental row drifts,
 the program's results agree to better than 1e-6 by a wide margin.
+
+### 1.1 Where bit-identity is not reachable
+
+Say these plainly rather than treating them as defects:
+
+| Case | Why it cannot match | Best achievable |
+|---|---|---|
+| transcendental calls | each platform links a different `libm` kernel; the tool does not rewrite library code | 1–3 ulp, measured 1 ulp at 0.1% of arguments |
+| `REAL*16` / `long double` | SPARC is binary128; x86-64 is 80-bit x87 | not reconcilable — change the type or accept the loss |
+| source that differs from the SPARC-era source | different expression, different result | fix the source; the tool reports it as a FAIL |
+| code that cannot be recompiled or replaced | the tool has nothing to act on | whatever it already produces |
+| any operation the target has no exact equivalent for | ISA difference | document the tolerance you accept |
+
+For these rows a tolerance is the correct contract, and a test that fails on a
+last-ulp difference is testing the wrong thing.
 
 ---
 
