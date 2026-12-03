@@ -59,20 +59,26 @@ VARIANCE_CLASSES = frozenset([
 # SPARC (Sun assembler syntax)
 # ---------------------------------------------------------------------------
 
+#: SPARC floating-point operations. FPop1 has both fsqrtd and fsmuld: the
+#: earlier comment claiming "fsqrtd does not exist" was simply wrong, and its
+#: absence made every double sqrt and every single*single->double multiply
+#: classify as INT. Both are real, common instructions in F77 numeric code.
 _SPARC_FP_OPS = {
     "fmuls": OpClass.FMUL, "fmuld": OpClass.FMUL, "fmulq": OpClass.FMUL,
+    "fsmuld": OpClass.FMUL,          # single x single -> double
     "fadds": OpClass.FADD, "faddd": OpClass.FADD, "faddq": OpClass.FADD,
     "fsubs": OpClass.FSUB, "fsubd": OpClass.FSUB, "fsubq": OpClass.FSUB,
     "fdivs": OpClass.FDIV, "fdivd": OpClass.FDIV, "fdivq": OpClass.FDIV,
-    "fsqrts": OpClass.FSQRT, "fsqrtq": OpClass.FSQRT,   # fsqrtd does not exist
+    "fsqrts": OpClass.FSQRT, "fsqrtd": OpClass.FSQRT, "fsqrtq": OpClass.FSQRT,
     "fcmps": OpClass.FCOM, "fcmpd": OpClass.FCOM, "fcmpq": OpClass.FCOM,
-    "fcmpe": OpClass.FCOM, "fcmpeq": OpClass.FCOM,
+    "fcmpes": OpClass.FCOM, "fcmped": OpClass.FCOM, "fcmpeq": OpClass.FCOM,
     "fmovs": OpClass.MOVE, "fmovd": OpClass.MOVE, "fmovq": OpClass.MOVE,
     "fnegs": OpClass.FNEG, "fnegd": OpClass.FNEG, "fnegq": OpClass.FNEG,
     "fabss": OpClass.FABS, "fabsd": OpClass.FABS, "fabsq": OpClass.FABS,
     "fitos": OpClass.FCVT, "fitod": OpClass.FCVT, "fitoq": OpClass.FCVT,
     "fstoi": OpClass.FCVT, "fdtoi": OpClass.FCVT, "fqtoi": OpClass.FCVT,
     "fstod": OpClass.FCVT, "fdtos": OpClass.FCVT, "fqtos": OpClass.FCVT,
+    "fstoq": OpClass.FCVT, "fdtoq": OpClass.FCVT, "fqtod": OpClass.FCVT,
 }
 
 #: VIS / packed (would be a variance source; the reference used no -xvector).
@@ -213,6 +219,25 @@ def classify_x86(mnemonic: str, operands: list[str]) -> OpClass:
         return OpClass.FCVT
     if core.endswith(("pd", "ps")) and core.startswith("cvt"):
         return OpClass.PACKED
+
+    # ABS and NEG have no dedicated x86 SSE instruction: gcc emits bit-masking
+    # with SSE registers instead.  SPARC has real fabs*/fneg* instructions, so
+    # classifying the x86 form as INT made the sides disagree on a pair of
+    # operations that cannot affect rounding at all.
+    #
+    # The masks gcc uses live in .rodata and are *loaded*, not immediates
+    # ("andps .LC0(%rip), %xmm0"), so the instruction line alone cannot tell
+    # abs from an arbitrary bitwise and.  Operand-less classification is the
+    # only sound option.  This is safe: gcc only emits SSE andps/xorps directly
+    # on FP values for the sign-mask idioms, and any genuine SIMD loop has
+    # already been caught by the PACKED branch above.
+    #   ABS: andps/andpd with the sign bit cleared
+    #   NEG: xorps/xorpd with the sign bit toggled
+    if core in ("andps", "andpd"):
+        return OpClass.FABS
+    if core in ("xorps", "xorpd"):
+        return OpClass.FNEG
+
     if m in ("movsd", "movss", "movapd", "movaps", "movdqa", "movdqu",
              "vmovsd", "vmovss", "vmovapd", "vmovaps", "vmovdqa", "vmovdqu"):
         return OpClass.MOVE
@@ -220,8 +245,8 @@ def classify_x86(mnemonic: str, operands: list[str]) -> OpClass:
     if m.startswith(("push", "pop", "mov", "lea", "cmp", "test", "add", "sub",
                      "inc", "dec", "and", "or", "xor", "shl", "shr", "sar",
                      "imul", "idiv", "cdq", "cqo", "neg", "not", "set",
-                     "stmxcsr", "ldmxcsr", "andl", "andq", "pxor", "xorps",
-                     "xorpd", "movq")):
+                     "stmxcsr", "ldmxcsr", "andl", "andq", "pxor",
+                     "movq")):
         return OpClass.INT
     if m.startswith("nop"):
         return OpClass.OTHER
