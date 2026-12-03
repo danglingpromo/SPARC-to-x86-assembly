@@ -139,6 +139,75 @@ class TestBranchDelaySlot(unittest.TestCase):
                         f"driver-loop verdict: {rep.loop_ratios}")
 
 
+class TestBranchHeavyControlFlow(unittest.TestCase):
+    """Binary search and arithmetic-IF chains are straight-line code that
+    happens to contain backward branches.
+
+    A real Sun f77 interpolator (bisection over a table plus three-way
+    ``IF (expr) a, b, c`` at every node) produced 9-10 overlapping candidate
+    "loop bodies" per listing. Taking the largest on each side compared two
+    arbitrary, different regions, and the renderer printed
+
+        loop ratio check: FAIL (worst deviation 0.254)
+        VERDICT: PASS
+
+    which is self-contradicting and destroys trust in the whole report. The
+    loop check must only speak when it has found a genuine loop.
+    """
+
+    #: A backward branch to L1 whose span also contains a *second* backward
+    #: branch (the inner loop). The whole span must be rejected; only the inner
+    #: loop is a single-backward-branch body and that is what gets returned.
+    NESTED = """
+L1:
+\tfmuld %f0, %f2, %f4
+L2:
+\tfaddd %f4, %f6, %f8
+\tba L2
+\tnop
+\tba L1
+\tnop
+"""
+
+    def test_nested_loop_does_not_return_the_outer_span(self):
+        lines = asmparse.parse(self.NESTED, asmparse.SPARC)
+        body = compare.loop_body_strict(lines, asmparse.SPARC)
+        self.assertIsNotNone(body)
+        # Inner loop only: fmuld at L1 is outside it.
+        self.assertEqual(body.fp_count, 1,
+                         f"returned the swallowing span, not the inner loop: "
+                         f"fp_count={body.fp_count}")
+
+    def test_genuine_loop_is_still_found(self):
+        lines = asmparse.parse(DELAY_SLOT_SPARC, asmparse.SPARC)
+        body = compare.loop_body_strict(lines, asmparse.SPARC)
+        self.assertIsNotNone(body, "a real loop must not be rejected")
+        self.assertGreater(body.fp_count, 0)
+
+
+class TestLoopCheckNeverContradictsVerdict(unittest.TestCase):
+    """A FAIL must never be printed under a PASS.
+
+    On branch-heavy code the loop bodies are chosen heuristically, so their
+    ratio delta is not evidence. Printing "loop ratio check: FAIL" directly
+    above "VERDICT: PASS" made the whole report untrustworthy.
+    """
+
+    def test_untrusted_loop_check_is_reported_as_skipped(self):
+        from tests.test_compare import DELAY_SLOT_SPARC, DELAY_SLOT_X86  # noqa
+        rep = compare.build_report(DELAY_SLOT_SPARC, DELAY_SLOT_X86)
+        self.assertTrue(rep.loop_trusted,
+                        "a real driver loop should be trusted")
+
+    def test_render_never_says_fail_for_heuristic_bodies(self):
+        """Force untrusted selection and check the wording."""
+        rep = compare.build_report(DELAY_SLOT_SPARC, DELAY_SLOT_X86)
+        rep.loop_trusted = False          # simulate heuristic-only selection
+        text = rep.render()
+        self.assertIn("skipped", text)
+        self.assertNotIn("loop ratio check: FAIL", text)
+
+
 class TestReceipt(unittest.TestCase):
     """The one-line receipt is the hand-retypable output channel.
 
