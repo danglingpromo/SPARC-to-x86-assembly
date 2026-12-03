@@ -634,6 +634,31 @@ def cmd_improve(args: argparse.Namespace) -> int:
         return 5
     compiler_name = args.compiler or cfg.get("compiler", "gfortran")
 
+    # No NAME means the whole directory: a real archive dir has many routines
+    # and the Makefile compiles all of them. Naming each one was a shell loop
+    # the user had to write, and a routine they forgot kept the plain build.
+    if name is None:
+        try:
+            sets_found = sets_mod.discover_all(directory)
+        except sets_mod.SetError as exc:
+            print(f"{PROG}: {exc}", file=sys.stderr)
+            return 2
+        worst = 0
+        for files in sets_found:
+            code = _improve_one(files.directory, files.name, cfg,
+                                compiler_name, args)
+            worst = max(worst, code)
+        return worst
+
+    return _improve_one(directory, name, cfg, compiler_name, args)
+
+
+def _improve_one(directory: pathlib.Path, name: str, cfg: dict,
+                 compiler_name: str, args: argparse.Namespace) -> int:
+    """The chain for a single set. Returns the exit code."""
+    from . import numeric as num_mod
+    from . import sets as sets_mod
+
     print(f"=== {name} ===")
     try:
         res = sets_mod.analyze(
@@ -1411,8 +1436,9 @@ outputs:
         formatter_class=_Formatter)
     sp.add_argument("directory", metavar="DIR",
                     help="directory holding the set")
-    sp.add_argument("name", metavar="NAME",
-                    help="set name, as in NAME.sparc.s / NAME.x86.s")
+    sp.add_argument("name", metavar="NAME", nargs="?",
+                    help="set name, as in NAME.sparc.s / NAME.x86.s; omit to "
+                         "operate on every Fortran source in DIR")
     _add_sun_source_opts(sp, long_form=False)
     sp.add_argument("--compiler", help="Fortran compiler (default gfortran)")
     sp.add_argument("--extra", nargs="*", metavar="FLAG",

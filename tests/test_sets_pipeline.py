@@ -300,3 +300,66 @@ class TestPlainSourceIsTheX86Source:
         assert res.generated_x86
         assert not res.guard_missing
         assert res.verdict == "PASS", res.problems
+
+
+class TestDiscoverAll:
+    """A real archive dir has many routines; the Makefile compiles all of them."""
+
+    def test_finds_every_stem(self, tmp_path, fixtures_dir):
+        for n in ("alpha", "beta"):
+            (tmp_path / f"{n}.f").write_text(
+                (fixtures_dir / "trouble_sub.f").read_text())
+            shutil.copy(fixtures_dir / "sample.sparc.s",
+                        tmp_path / f"{n}.sparc.s")
+        names = sorted(f.name for f in sets.discover_all(tmp_path))
+        assert names == ["alpha", "beta"]
+
+    def test_numprobe_driver_is_not_a_stem(self, tmp_path, fixtures_dir):
+        """NAME.numprobe.f is a generated probe, not a library source."""
+        (tmp_path / "alpha.f").write_text(
+            (fixtures_dir / "trouble_sub.f").read_text())
+        shutil.copy(fixtures_dir / "sample.sparc.s",
+                    tmp_path / "alpha.sparc.s")
+        (tmp_path / "alpha.numprobe.f").write_text(
+            (fixtures_dir / "trouble_sub.f").read_text())
+        names = [f.name for f in sets.discover_all(tmp_path)]
+        assert names == ["alpha"]
+
+    def test_not_a_directory_is_an_error(self, tmp_path):
+        with pytest.raises(sets.SetError, match="not a directory"):
+            sets.discover_all(tmp_path / "nope")
+
+    def test_empty_directory_is_an_error(self, tmp_path):
+        with pytest.raises(sets.SetError, match="no Fortran sources"):
+            sets.discover_all(tmp_path)
+
+    def test_stem_with_no_set_is_skipped(self, tmp_path):
+        """A lone NAME.f77 has no set convention match; skip, do not fail."""
+        (tmp_path / "orphan.f77").write_text("      END\n")
+        with pytest.raises(sets.SetError, match="no analysable sets"):
+            sets.discover_all(tmp_path)
+
+
+class TestRebuildWithoutSource:
+    """--rebuild-x86 with no Fortran source has nothing to rebuild from."""
+
+    def test_rebuild_with_only_asm_is_an_error(self, tmp_path, fixtures_dir):
+        shutil.copy(fixtures_dir / "sample.sparc.s", tmp_path / "t.sparc.s")
+        shutil.copy(fixtures_dir / "sample.x86.s", tmp_path / "t.x86.s")
+        with pytest.raises(sets.SetError, match="no t.x86.f"):
+            sets.analyze(tmp_path, "t", sun_flags=SUN, rebuild_x86=True,
+                         write=False)
+
+
+class TestUnsupportedFlagFailsTheBuild:
+    """An unsupported flag must fail before anything is written."""
+
+    def test_unsupported_flag_writes_nothing(self, tmp_path, fixtures_dir):
+        shutil.copy(fixtures_dir / "sample.sparc.s", tmp_path / "t.sparc.s")
+        (tmp_path / "t.f").write_text(
+            (fixtures_dir / "trouble_sub.f").read_text())
+        res = sets.analyze(tmp_path, "t", sun_flags=["-g", "-O", "-fPIC"],
+                           rebuild_x86=True, write=True)
+        assert res.verdict == "FAIL"
+        assert any("unsupported flag" in p for p in res.problems)
+        assert not (tmp_path / "t.new.x86.s").exists()
