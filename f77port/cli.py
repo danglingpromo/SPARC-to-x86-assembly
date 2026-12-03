@@ -43,7 +43,7 @@ examples:
   f77port compare foo.sparc.s foo.x86.s --strict
 
   # rewrite an existing x86 listing for SPARC rounding behaviour
-  f77port normalize foo.x86.s -o foo.f77port.s
+  f77port normalize foo.x86.s -o foo.new.x86.s
 
 exit codes:
   0 success        1 tool/compile failure   2 file not found / bad strict result
@@ -425,7 +425,7 @@ def cmd_normalize(args: argparse.Namespace) -> int:
         return 4
 
     out = pathlib.Path(args.output or
-                       (str(args.input).replace(".s", "") + ".f77port.s"))
+                       (str(args.input).replace(".s", "") + ".new.x86.s"))
     out.write_text(res.text)
     print(f"wrote {out}")
     if res.guard:
@@ -533,7 +533,8 @@ def cmd_pair(args: argparse.Namespace) -> int:
             print(f"  - {p}", file=sys.stderr)
         return 4
 
-    norm_out = pathlib.Path(args.out_normalized or (src_path.stem + ".f77port.s"))
+    norm_out = pathlib.Path(args.out_normalized
+                              or (src_path.stem + ".new.x86.s"))
     norm_out.write_text(res.text)
     print(f"\nnormalized assembly written to {norm_out}")
 
@@ -647,14 +648,10 @@ def cmd_improve(args: argparse.Namespace) -> int:
 
     print(sets_mod.render(res))
 
-    # The normalized output goes to NAME.new.x86.s, because that is what
-    # analyze writes and it must never overwrite an input. build-lib looks for
-    # NAME.f77port.s, so stage a copy under that name -- the whole point is
-    # that the assembly which was checked is the assembly that ships.
-    staged = None
-    if res.new_asm is not None:
-        staged = res.new_asm.with_name(f"{name}.f77port.s")
-        staged.write_text(res.new_asm.read_text())
+    # analyze writes NAME.new.x86.s, which is also the name build-lib reads,
+    # so there is nothing to stage and no second copy to drift. Keeping a second copy under a
+    # second name meant one of them could go stale and be built by mistake.
+    staged = res.new_asm
 
     num_res = None
     src = res.files.sparc_source
@@ -821,7 +818,7 @@ def cmd_build_lib(args: argparse.Namespace) -> int:
     """Build a static library from a directory of Fortran sources.
 
     Sources named ``*.f77port.f`` are treated as port targets: if a matching
-    ``<stem>.f77port.s`` sits next to them, that pre-verified assembly is
+    ``<stem>.new.x86.s`` sits next to them, that pre-verified assembly is
     assembled and used *instead of* recompiling the Fortran. Everything else is
     compiled normally. The result is a single ``.a``.
 
@@ -881,9 +878,9 @@ def cmd_build_lib(args: argparse.Namespace) -> int:
     for src in for_f:
         stem = src.stem
         obj = obj_dir / (stem + ".o")
-        norm_asm = args.asm_dir and pathlib.Path(args.asm_dir) / (stem + ".f77port.s")
+        norm_asm = args.asm_dir and pathlib.Path(args.asm_dir) / (stem + ".new.x86.s")
         if norm_asm is None or not norm_asm.exists():
-            norm_asm = src.with_name(stem + ".f77port.s")
+            norm_asm = src.with_name(stem + ".new.x86.s")
         if norm_asm.exists():
             cmd = [cc, "-c", "-g", "-O1", str(norm_asm), "-o", str(obj)]
             what = f"verified asm {norm_asm.name}"
@@ -1189,7 +1186,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=_Formatter)
     sp.add_argument("input", metavar="X86.S", help="x86-64 assembly to rewrite")
     sp.add_argument("-o", "--output", metavar="OUT.S",
-                    help="output path (default <input>.f77port.s)")
+                    help="output path (default <input>.new.x86.s)")
     sp.add_argument("--no-fma", action="store_true", help="do not split FMAs")
     sp.add_argument("--no-guard", action="store_true", help="do not insert MXCSR guard")
     sp.add_argument("--no-verify", action="store_true", help="skip the verify gate")
@@ -1299,7 +1296,7 @@ outputs:
         help="build a .a from a directory, using verified asm where available",
         description="Compile every Fortran/C source in a directory into a single "
                     "static library. A source is compiled from its "
-                    "<stem>.f77port.s when that verified assembly exists, and "
+                    "<stem>.new.x86.s when that verified assembly exists, and "
                     "from the Fortran otherwise, so the arithmetic that was "
                     "checked is the arithmetic that ships.",
         formatter_class=_Formatter)
@@ -1311,7 +1308,7 @@ outputs:
     sp.add_argument("--objdir", metavar="DIR",
                     help="where to put .o files (default: DIR/obj)")
     sp.add_argument("--asm-dir", metavar="DIR",
-                    help="look for <stem>.f77port.s here instead of beside the "
+                    help="look for <stem>.new.x86.s here instead of beside the "
                          "source")
     _add_sun_source_opts(sp, long_form=False)
     sp.add_argument("--compiler",
@@ -1371,7 +1368,7 @@ outputs:
         help="one command: find the set, compare, normalize, report, probe",
         description="The whole chain for one routine. Locates the set in DIR "
                     "from NAME, compiles and compares, writes "
-                    "NAME.f77port.s, reports the numeric deviation when a "
+                    "NAME.new.x86.s, reports the numeric deviation when a "
                     "reference exists, and says what to run next. Equivalent "
                     "to analyze plus the staging build-lib needs, with the "
                     "filenames worked out for you.",

@@ -51,8 +51,8 @@ def test_name_is_normalised(lib_src, run_cli):
 
 @needs_gcc
 def test_prebuilt_asm_is_used_instead_of_recompiling(lib_src, run_cli):
-    """A signed-off <stem>.f77port.s must win over the Fortran source."""
-    asm = lib_src / "addone.f77port.s"
+    """A signed-off <stem>.new.x86.s must win over the Fortran source."""
+    asm = lib_src / "addone.new.x86.s"
     asm.write_text(
         "\t.text\n"
         "\t.globl\taddone_\n"
@@ -70,7 +70,7 @@ def test_prebuilt_asm_is_used_instead_of_recompiling(lib_src, run_cli):
     )
     code, out, err = run_cli(["build-lib", str(lib_src), SUN, "--verbose"])
     assert code == 0, err
-    assert "verified asm addone.f77port.s" in out
+    assert "verified asm addone.new.x86.s" in out
 
 
 def test_missing_compiler(tmp_path, run_cli, monkeypatch):
@@ -169,8 +169,8 @@ def test_sparc_reference_source_is_not_compiled(lib_src, run_cli, fixtures_dir):
 
 
 def test_a_verified_asm_is_used_for_its_own_stem(lib_src, run_cli):
-    """The staged .f77port.s wins over recompiling the Fortran."""
-    (lib_src / "addone.f77port.s").write_text(
+    """The staged .new.x86.s wins over recompiling the Fortran."""
+    (lib_src / "addone.new.x86.s").write_text(
         "\t.text\n\t.globl\taddone_\naddone_:\n\tret\n")
     code, out, err = run_cli(["build-lib", str(lib_src), SUN, "--name", "demo"])
     assert code == 0, err

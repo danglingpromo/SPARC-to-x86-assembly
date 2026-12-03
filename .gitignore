@@ -5,7 +5,7 @@ __pycache__/
 build/
 dist/
 *.o
-*.f77port.s
+*.new.x86.*
 *.x86.s
 !tests/fixtures/*.x86.s
 .f77port.json

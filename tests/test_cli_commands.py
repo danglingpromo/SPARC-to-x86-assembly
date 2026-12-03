@@ -146,7 +146,7 @@ class TestBuildLib:
             "      SUBROUTINE A(X)\n      REAL X\n      X = X * 2.0\n"
             "      RETURN\n      END\n")
         # A verified listing beside the Fortran: build-lib must prefer it.
-        (src / "b.f77port.s").write_text("")
+        (src / "b.new.x86.s").write_text("")
         (src / "b.f").write_text("      SUBROUTINE B\n      RETURN\n      END\n")
         return src
 
@@ -200,7 +200,7 @@ class TestImprove:
         d = self._set(tmp_path, fixtures_dir)
         code, out, err = run_cli(["improve", str(d), "t", "--sun=-g -O"])
         assert code in (0, 3), out + err
-        assert (d / "t.f77port.s").is_file()
+        assert (d / "t.new.x86.s").is_file()
 
     def test_reports_the_numeric_status_when_there_is_no_reference(
             self, run_cli, tmp_path, fixtures_dir):

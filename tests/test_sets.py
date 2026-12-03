@@ -158,7 +158,7 @@ class TestAnalyzeCli:
     def test_dry_run_writes_nothing(self, setdir, run_cli):
         code, out, _ = run_cli(["analyze", str(setdir), "t", SUN, "--dry-run"])
         assert code == 0, out
-        assert list(setdir.glob("*.new.x86.*")) == []
+        assert list(setdir.glob("*.f77port.*")) == []
 
 
 class TestSupportedCommand:
