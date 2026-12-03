@@ -557,6 +557,19 @@ def cmd_pair(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _stem_of(src) -> str:
+    """Strip a set suffix: ``foo.sparc.f`` -> ``foo``.
+
+    The driver and reference files are named from this, so ``analyze DIR NAME``
+    and ``numeric DIR NAME`` agree on what NAME means.
+    """
+    name = src.name
+    for suffix in (".sparc.f", ".sparc.F", ".f", ".F", ".for", ".f77"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return src.stem
+
+
 def cmd_numeric(args: argparse.Namespace) -> int:
     """Probe a routine with generated inputs and diff the numbers."""
     import pathlib
@@ -565,6 +578,16 @@ def cmd_numeric(args: argparse.Namespace) -> int:
     from . import numeric as num_mod
 
     src = pathlib.Path(args.source)
+    # 'numeric DIR NAME' mirrors 'analyze DIR NAME': resolve NAME against DIR
+    # so the same set the assembly pass looked at is the one probed. A bare
+    # file path in the first position still works, which is what a one-off
+    # probe of an arbitrary source looks like.
+    if args.stem:
+        src = pathlib.Path(args.source) / f"{args.stem}.sparc.f"
+        if not src.is_file():
+            alt = pathlib.Path(args.source) / f"{args.stem}.sparc.F"
+            if alt.is_file():
+                src = alt
     if not src.is_file():
         print(f"{PROG}: source not found: {src}", file=sys.stderr)
         return 2
@@ -575,14 +598,39 @@ def cmd_numeric(args: argparse.Namespace) -> int:
         return 2
 
     driver = num_mod.generate_driver(sig, cases=max(1, args.cases))
-    if args.dump_driver:
+
+    # The driver and the reference are named from the stem, not from whatever
+    # the shell's cwd happens to be. A redirect would land in the caller's
+    # directory and silently diverge from the set the arguments named, which is
+    # the kind of mismatch this tool exists to eliminate. The convention matches
+    # the input: NAME.sparc.f -> NAME.numprobe.f and NAME.numprobe.sparc.txt.
+    stem = args.stem or _stem_of(src)
+    if args.dump_driver or args.output:
+        dest = pathlib.Path(args.output) if args.output else \
+            src.with_name(f"{stem}.numprobe.f")
+        dest.write_text(driver)
+        print(f"driver written to {dest}")
+        print(f"  on the SPARC machine: f77 <your flags> "
+              f"{dest.name} {src.name} -o {stem}.numprobe")
+        print(f"  then save its output as {stem}.numprobe.sparc.txt")
+        if args.print_driver:
+            print()
+            print(driver)
+        return 0
+    if args.print_driver:
         print(driver)
         return 0
 
-    if args.reference:
-        ref = pathlib.Path(args.reference)
+    if args.reference is not None:
+        # Bare --reference means "the file this tool told you to save". Naming
+        # it once in the message and meaning it the next time you run is worth
+        # more than the flag's flexibility.
+        ref = pathlib.Path(args.reference) if args.reference else \
+            src.with_name(f"{stem}.numprobe.sparc.txt")
         if not ref.is_file():
             print(f"{PROG}: reference not found: {ref}", file=sys.stderr)
+            print(f"  run the driver on the SPARC machine and save its stdout "
+                  f"there as {ref.name}", file=sys.stderr)
             return 2
         # The reference came from the SPARC machine. Reproduce it here by
         # building the same driver locally and diffing the two texts.
@@ -1094,6 +1142,9 @@ outputs:
         formatter_class=_Formatter)
     sp.add_argument("source", metavar="ROUTINE.F",
                     help="Fortran source containing the routine to probe")
+    sp.add_argument("stem", nargs="?", metavar="NAME",
+                    help="set name, as in 'analyze DIR NAME': DIR/NAME.sparc.f "
+                         "is used as the source when this is given")
     sp.add_argument("--name", metavar="ROUTINE",
                     help="routine to probe, if the file has more than one "
                          "(default: the first SUBROUTINE/FUNCTION found)")
@@ -1104,10 +1155,18 @@ outputs:
     sp.add_argument("--extra", nargs="*", metavar="FLAG",
                     help="extra compiler flags")
     sp.add_argument("--dump-driver", action="store_true",
-                    help="print the generated driver and exit")
-    sp.add_argument("--reference", metavar="FILE",
-                    help="a saved probe output from the SPARC machine to diff "
-                         "against, instead of running the source here")
+                    help="write the generated driver next to the source and "
+                         "exit; the name is derived automatically, so no "
+                         "redirect is needed")
+    sp.add_argument("-o", "--output", metavar="FILE",
+                    help="override the automatic driver path")
+    sp.add_argument("--print-driver", action="store_true",
+                    help="print the driver to stdout as well as writing it")
+    sp.add_argument("--reference", metavar="FILE", nargs="?",
+                    const="", default=None,
+                    help="a saved probe output from the SPARC machine; with no "
+                         "value, the automatic name NAME.numprobe.sparc.txt "
+                         "beside the source is used")
     sp.add_argument("--json", action="store_true",
                     help="print the result as JSON")
     sp.set_defaults(func=cmd_numeric)

@@ -270,11 +270,78 @@ class TestNumericCli:
         assert "nothing to compare against" in err
         assert "--reference" in err
 
-    def test_dump_driver_prints_fortran(self, run_cli):
-        code, out, _ = run_cli(["numeric", self.SRC, "--dump-driver"])
+    def test_dump_driver_writes_beside_the_source(self, run_cli, tmp_path):
+        """No redirect and no filename: the name is derived from the input."""
+        import shutil
+        src = tmp_path / "mytest.sparc.f"
+        shutil.copy(FIXTURES / "loops.f", src)
+        code, out, _ = run_cli(["numeric", str(src), "--dump-driver"])
+        assert code == 0
+        written = tmp_path / "mytest.numprobe.f"
+        assert written.is_file()
+        assert "PROGRAM NUMPROBE" in written.read_text()
+        assert str(written) in out
+
+    def test_dump_message_names_the_next_commands(self, run_cli, tmp_path):
+        import shutil
+        src = tmp_path / "mytest.sparc.f"
+        shutil.copy(FIXTURES / "loops.f", src)
+        _, out, _ = run_cli(["numeric", str(src), "--dump-driver"])
+        assert "mytest.numprobe.sparc.txt" in out
+
+    def test_dir_name_form_resolves_the_set(self, run_cli, tmp_path):
+        """'numeric DIR NAME' agrees with 'analyze DIR NAME' about NAME."""
+        import shutil
+        d = tmp_path / "work"
+        d.mkdir()
+        (d / "s.sparc.f").write_text((FIXTURES / "loops.f").read_text())
+        code, out, _ = run_cli(["numeric", str(d), "s", "--dump-driver"])
+        assert code == 0
+        assert (d / "s.numprobe.f").is_file()
+
+    def test_output_flag_overrides_the_name(self, run_cli, tmp_path):
+        dest = tmp_path / "chosen.f"
+        code, _, _ = run_cli(["numeric", self.SRC, "-o", str(dest)])
+        assert code == 0 and dest.is_file()
+
+    def test_print_driver_also_prints(self, run_cli, tmp_path):
+        dest = tmp_path / "x.f"
+        code, out, _ = run_cli(["numeric", self.SRC, "--dump-driver",
+                                "-o", str(dest), "--print-driver"])
         assert code == 0
         assert "PROGRAM NUMPROBE" in out
-        assert "CALL LOOPSUM(" in out
+
+    def test_bare_reference_uses_the_automatic_name(self, run_cli, tmp_path):
+        """Typing the filename once is enough; the flag knows the convention."""
+        import shutil
+        src = tmp_path / "mytest.sparc.f"
+        shutil.copy(FIXTURES / "loops.f", src)
+        ref = tmp_path / "mytest.numprobe.sparc.txt"
+        if shutil.which("gfortran"):
+            from f77port import numeric as n
+            sig = n.parse_signature(src.read_text())
+            ref.write_text(n.compile_and_run(n.generate_driver(sig), [src],
+                                             "gfortran", tmp_path))
+        else:
+            ref.write_text("case1 ACC 1.0E+00\n")
+        code, out, _ = run_cli(["numeric", str(src), "--reference"])
+        assert code in (0, 3), out
+
+    def test_missing_automatic_reference_says_where_to_put_it(self, run_cli,
+                                                              tmp_path):
+        import shutil
+        src = tmp_path / "mytest.sparc.f"
+        shutil.copy(FIXTURES / "loops.f", src)
+        code, _, err = run_cli(["numeric", str(src), "--reference"])
+        assert code == 2
+        assert "mytest.numprobe.sparc.txt" in err
+
+    def test_wrong_stem_reports_the_path_it_tried(self, run_cli, tmp_path):
+        d = tmp_path / "work"
+        d.mkdir()
+        code, _, err = run_cli(["numeric", str(d), "absent", "--dump-driver"])
+        assert code == 2
+        assert "absent.sparc.f" in err
 
     @needs_gfortran
     def test_match_against_a_reference(self, run_cli, tmp_path):
