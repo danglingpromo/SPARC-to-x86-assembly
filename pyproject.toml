@@ -7,7 +7,7 @@ name = "f77port"
 version = "0.1.0"
 description = "Offline Sun f77 / SPARC -> x86-64 gfortran porting helper (assembly comparison and normalization)"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.8,<3.12"
 license = { text = "MIT" }
 dependencies = []
 
@@ -16,3 +16,11 @@ f77port = "f77port.cli:main"
 
 [tool.setuptools]
 packages = ["f77port"]
+
+# Nothing here needs a third-party package at runtime, and nothing needs pytest
+# either -- the suite is stdlib unittest. That is deliberate: the tool has to run
+# on a locked-down target machine with no PyPI access. uv is used only to pin the
+# interpreter and keep the environment isolated from whatever python is on PATH.
+[tool.uv]
+# Keep the environment self-contained; never fall back to a system interpreter.
+managed = true

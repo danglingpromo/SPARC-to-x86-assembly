@@ -19,8 +19,33 @@ command to run on the Solaris 9 box and stops.
 
 ## Quick start
 
+With uv — pinned interpreter, isolated environment, nothing installed system-wide:
+
+```sh
+uv sync --frozen          # provisions 3.9 from .python-version, installs f77port
+uv run f77port --version  # runs inside that environment
+```
+
+Without uv, using whatever python3 you already have:
+
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -e .
+```
+
+`--frozen` means uv installs exactly what `uv.lock` records and resolves nothing
+new, so it works offline once the interpreter is present. No runtime dependencies
+exist, so the only thing uv fetches is the interpreter itself if it is missing.
+
+Supported python: **>=3.8,<3.12**. Pinned at 3.9 because that is RHEL 8's newest
+appstream package, so the target machine normally has it already. 3.12 is
+excluded deliberately — the code runs on it, but this is unattended build
+tooling and a major interpreter change is not accepted without a reason.
+
+On a machine where you only want to run the tool and not install it:
+
+```sh
+PYTHONPATH=/path/to/SPARC-to-x86-assembly python3 -m f77port analyze . myTest \
+    --receipt --sun="-g -O -KPIC -DSYSV"
 ```
 
 Set-based, one command:
@@ -128,12 +153,18 @@ For the last four rows the goal is **closest achievable**, not bit-identical. Se
 ## Tests
 
 ```sh
-.venv/bin/python -m unittest discover -s tests -t .
+uv run python -m unittest discover -s tests -t .
 ```
 
-113 tests. Runtime tests compile, assemble and **execute** the normalized code;
-`tests/test_high_loop_drift.py` asserts the normalized build is bit-identical to a
-two-rounding reference over 10,000 iterations.
+143 tests, under half a second. Runtime tests compile, assemble and **execute** the
+normalized code; `tests/test_high_loop_drift.py` asserts the normalized build is
+bit-identical to a two-rounding reference over 10,000 iterations.
+
+The suite is stdlib `unittest` — no pytest, no plugins — so it runs anywhere the
+tool does. Verified green on 3.8, 3.9, 3.10 and 3.11; `tests/test_packaging.py`
+fails the build if the interpreter running it falls outside `requires-python`, or
+if `.python-version` and `uv.lock` drift apart, or if a runtime dependency is ever
+added.
 
 ## Validation against real SPARC
 
