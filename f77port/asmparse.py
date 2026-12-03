@@ -77,6 +77,40 @@ def _split_operands(s: str) -> list[str]:
     return [o for o in out if o]
 
 
+def _synth_objdump_labels(lines: list["Line"]) -> list["Line"]:
+    """Give objdump branch targets a label so loops can be found.
+
+    objdump prints ``bne %icc, 3c <saxpy_+0x3c>`` and never emits a line
+    labelled ``3c``. Every loop detector in compare.py works by matching a
+    branch target to a label, so without this the listing appears to contain no
+    loops at all -- a real disassembly of a real SAXPY loop reported
+    "loop bodies: 0". Synthetic ``.L3c`` labels restore the structure without
+    altering any instruction.
+    """
+    if not any(ln.kind is Kind.INSTR for ln in lines):
+        return lines
+    targets: set[str] = set()
+    for ln in lines:
+        if ln.kind is not Kind.INSTR:
+            continue
+        for op in ln.operands:
+            m = re.match(r"^([0-9a-fA-F]+)\s+<", op.strip())
+            if m:
+                targets.add(m.group(1).lower())
+    if not targets:
+        return lines
+    out: list[Line] = []
+    for ln in lines:
+        if ln.kind is Kind.INSTR:
+            m = re.match(r"^\s*([0-9a-fA-F]+):", ln.raw)
+            if m and m.group(1).lower() in targets:
+                name = f".L{m.group(1).lower()}"
+                out.append(Line(name + ":", Kind.LABEL, label=name,
+                                lineno=ln.lineno))
+        out.append(ln)
+    return out
+
+
 def parse(text: str, dialect: str) -> list[Line]:
     """Parse assembly ``text`` for the given ``dialect`` (SPARC or X86)."""
     if dialect not in (SPARC, X86):
@@ -84,7 +118,7 @@ def parse(text: str, dialect: str) -> list[Line]:
     lines: list[Line] = []
     for i, raw in enumerate(text.splitlines(), start=1):
         lines.append(_parse_line(raw, dialect, i))
-    return lines
+    return _synth_objdump_labels(lines)
 
 
 def _parse_line(raw: str, dialect: str, lineno: int) -> Line:
@@ -96,6 +130,22 @@ def _parse_line(raw: str, dialect: str, lineno: int) -> Line:
     # Comments: SPARC uses '!', x86 uses '#'.
     if stripped.startswith("!") or (dialect == X86 and stripped.startswith("#")):
         return Line(raw, Kind.COMMENT, lineno=lineno)
+
+    # objdump -d emits a short header before the first function. Those lines look
+    # like instructions to a naive tokeniser ("file format elf32-sparc",
+    # "Disassembly of section .text:") and inflate the instruction count. Skip
+    # them: they appear only before the first address-labelled line.
+    if re.match(r"^\S+:\s+file format ", stripped) or \
+            stripped.lower().startswith("disassembly of section"):
+        return Line(raw, Kind.DIRECTIVE, mnemonic=stripped, lineno=lineno)
+
+    # objdump -d function label:  "00000000 <saxpy_>:". Without this the line
+    # parses as an instruction and the listing has no labels at all, so every
+    # loop detector and the has_listing_structure check fail even though the
+    # disassembly is perfectly good.
+    m_fn = _OBJDUMP_LABEL.match(stripped)
+    if m_fn:
+        return Line(raw, Kind.LABEL, label=m_fn.group(1), lineno=lineno)
 
     # objdump -d disassembly, checked before the label rule because "0:" looks
     # exactly like a numeric label. Without this the address became the label
@@ -161,6 +211,9 @@ _OBJDUMP = re.compile(
     r"([A-Za-z][A-Za-z0-9_.]*)"        # mnemonic
     r"[\s]*(.*)$"                      # operands
 )
+
+#: objdump function label:  "00000000 <saxpy_>:"
+_OBJDUMP_LABEL = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$")
 
 
 def _parse_instr(body: str, dialect: str, lineno: int) -> Line:
