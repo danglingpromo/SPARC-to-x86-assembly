@@ -231,6 +231,83 @@ class TestAnalyzeCli(unittest.TestCase):
         self.assertEqual(list(self.dir.glob("*.new.x86.*")), [])
 
 
+class TestSupportedCommand(unittest.TestCase):
+    """Pin the exact invocation the air-gapped target machine uses.
+
+    The user works from a checkout on an x86 box with both listings present,
+    cd'd into the repo, and runs this verbatim on every iteration:
+
+        uv run f77port analyze ./work trouble_sub --sun="-g -O" --fingerprint
+
+    It has to keep producing one typed code and nothing else on stdout, because
+    the whole feedback loop is retyping that line. These tests exist so a later
+    refactor cannot quietly change the flag name, add noise to stdout, or make
+    the command need a compiler it does not have.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+        self.work = self.dir / "work"
+        self.work.mkdir()
+        # Both listings present: no compiler is needed or consulted.
+        (self.work / "trouble_sub.sparc.s").write_text(SPARC_FIXTURE.read_text())
+        (self.work / "trouble_sub.x86.s").write_text(X86_FIXTURE.read_text())
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _cli(self, argv):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from f77port import cli
+        out, err = io.StringIO(), io.StringIO()
+        old = os.getcwd()
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                try:
+                    code = cli.main(argv)
+                except SystemExit as exc:
+                    code = exc.code
+        finally:
+            os.chdir(old)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_exact_supported_command(self):
+        code, out, err = self._cli([
+            "analyze", str(self.work), "trouble_sub",
+            "--sun=-g -O", "--fingerprint"])
+        self.assertEqual(code, 0, out + err)
+        lines = [ln for ln in out.strip().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1,
+                         f"expected exactly the code, got:\n{out}")
+        code_text = lines[0]
+        self.assertRegex(code_text, r"^[0-9A-Z]{4}(-[0-9A-Z]{4}){5}$")
+        self.assertEqual(len(code_text), 29, code_text)
+
+    def test_supported_command_needs_no_compiler(self):
+        """The target machine may have no Fortran compiler at all."""
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from f77port import cli
+        out = io.StringIO()
+        with mock.patch("shutil.which", return_value=None):
+            with redirect_stdout(out):
+                code = cli.main([
+                    "analyze", str(self.work), "trouble_sub",
+                    "--sun=-g -O", "--fingerprint"])
+        self.assertEqual(code, 0, out.getvalue())
+
+    def test_plain_sun_flags_need_no_preset(self):
+        """--sun alone must work; a preset must not be required."""
+        code, out, err = self._cli([
+            "analyze", str(self.work), "trouble_sub",
+            "--sun=-g -O", "--fingerprint", "--no-prompt"])
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("preset", out.lower())
+
+
 class TestExitCodes(unittest.TestCase):
     """Pin the exit codes the README documents, so docs and code cannot drift."""
 
