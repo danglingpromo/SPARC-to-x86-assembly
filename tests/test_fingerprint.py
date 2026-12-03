@@ -135,19 +135,22 @@ class TestRoundTrip:
 
 class TestLayout:
     def test_code_is_short_enough_to_type(self, passing):
-        assert len(fp.encode(passing)) <= 48
+        # 40 payload chars plus nine dashes. The ceiling exists because the
+        # whole feedback loop is retyping this line by hand.
+        assert len(fp.encode(passing)) <= 52
 
     def test_code_shape(self, passing):
         code = fp.encode(passing)
         groups = code.split("-")
-        # 37 payload chars in 10 quads: nine of four, then one.
+        # 40 payload chars is ten whole quads -- no ragged tail.
         assert len(groups) == 10, code
-        assert [len(g) for g in groups] == [4] * 9 + [1], code
+        assert [len(g) for g in groups] == [4] * 10, code
 
     def test_payload_bits_add_up(self):
         assert fp._NBYTES * 8 + fp._PAD == fp._NCHARS * 5
-        assert fp._NBYTES == 23
-        assert fp._NCHARS == 37
+        assert fp._NBYTES == 25
+        assert fp._NCHARS == 40
+        assert fp._PAD == 0
 
 
 class TestCounts:
