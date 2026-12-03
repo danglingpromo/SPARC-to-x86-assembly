@@ -710,7 +710,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
     if args.fingerprint:
         from . import fingerprint as fp_mod
-        print(fp_mod.encode(res.report, res.verdict))
+        print(fp_mod.encode(res.report, res.verdict,
+                            cands=len(getattr(res, "candidate_listings", ())),
+                            no_compiler=getattr(res, "no_compiler", False)))
     elif args.receipt:
         print(sets_mod.receipt(res))
     else:

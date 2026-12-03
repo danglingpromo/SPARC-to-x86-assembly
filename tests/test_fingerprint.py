@@ -149,23 +149,47 @@ class TestRoundTrip(unittest.TestCase):
 class TestLength(unittest.TestCase):
     def test_code_is_short_enough_to_type(self):
         code = fp.encode(_pass_rep())
-        self.assertLessEqual(len(code), 30, code)
+        self.assertLessEqual(len(code), 48, code)
 
-    def test_code_is_29_chars_grouped_in_quads(self):
+    def test_code_shape(self):
         code = fp.encode(_pass_rep())
-        self.assertEqual(len(code), 29, code)
-        # 24 payload chars in 6 quads -> 5 dashes, 29 typed.
-        self.assertEqual(code.count("-"), 5, code)
+        # 37 payload chars in 10 quads -> 9 dashes; last quad is 1 char.
+        self.assertEqual(code.count("-"), 9, code)
         groups = code.split("-")
-        self.assertEqual(len(groups), 6, code)
-        for group in groups:
+        for group in groups[:-1]:
             self.assertEqual(len(group), 4, code)
+        self.assertEqual(len(groups[-1]), 1, code)
 
-    def test_payload_has_no_padding_bits(self):
-        """15 bytes is exactly 24 base32 chars -- nothing to leak or fudge."""
-        self.assertEqual(fp._NBYTES, 15)
-        self.assertEqual(fp._NCHARS, 24)
-        self.assertEqual(fp._PAD, 0)
+    def test_payload_matches_declared_bits(self):
+        self.assertEqual(fp._NBYTES, 23)
+        self.assertEqual(fp._NCHARS, 37)
+        self.assertEqual(fp._NBYTES * 8 + fp._PAD, fp._NCHARS * 5)
+
+    def test_per_class_counts_round_trip(self):
+        """The four counted classes survive exactly.
+
+        This is what turns 'fadd share differs by 0.294' into 'sparc fadd=0,
+        x86 fadd=18' -- a fact checkable against the listing rather than a
+        share that has to be trusted.
+        """
+        rep = _Rep(_Ratios({"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 16},
+                           {"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 10}))
+        d = fp.decode(fp.encode(rep))
+        self.assertEqual(d["sparc_counts"],
+                         {"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 16})
+        self.assertEqual(d["x86_counts"],
+                         {"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 10})
+
+    def test_counts_cap_at_255(self):
+        rep = _Rep(_Ratios({"FADD": 400}, {"FADD": 400}))
+        d = fp.decode(fp.encode(rep))
+        self.assertEqual(d["sparc_counts"]["FADD"], 255)
+
+    def test_absent_class_counts_as_zero(self):
+        rep = _Rep(_Ratios({"FADD": 2}, {"FADD": 2}))
+        d = fp.decode(fp.encode(rep))
+        self.assertEqual(d["sparc_counts"]["FCOM"], 0)
+        self.assertEqual(d["x86_counts"]["FCOM"], 0)
 
 
 class TestTypingTolerance(unittest.TestCase):

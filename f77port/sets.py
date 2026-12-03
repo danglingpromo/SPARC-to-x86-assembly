@@ -122,6 +122,15 @@ class AnalysisResult:
     notes: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     diffs: dict[str, tuple[int, int]] = field(default_factory=dict)
+    #: Other files in the directory that parse as real listings. Non-empty only
+    #: when the supplied reference was not assembly, and it is the difference
+    #: between "your file is wrong, fix it" and "the listing is sitting right
+    #: there under the compiler's default name".
+    candidate_listings: list[str] = field(default_factory=list)
+    #: True when no x86 listing was supplied and no compiler could be found to
+    #: make one. That is a distinct failure from "the SPARC file is a log" and
+    #: the two get confused when only the verdict is visible.
+    no_compiler: bool = False
 
     @property
     def ok(self) -> bool:
@@ -306,6 +315,7 @@ def analyze(directory: pathlib.Path | str,
         bad = report.build_log or report.wrong_lang or report.binary
         if bad == "sparc":
             cands = _candidate_listings(files.directory, exclude=files.sparc_asm)
+            res.candidate_listings = [p.name for p in cands]
             if cands:
                 res.problems.append(
                     f"{files.sparc_asm.name} is not assembly; these nearby "
