@@ -356,7 +356,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
             print(f"{PROG}: file not found: {p}", file=sys.stderr)
             return 2
     rep = compare.build_report(_read(args.sparc), _read(args.x86))
-    if args.receipt:
+    if args.fingerprint:
+        from . import fingerprint as fp_mod
+        print(fp_mod.encode(rep))
+    elif args.receipt:
         # Prefer the set name ("foo") over the literal file name; fall back to
         # the stem so a plain "foo.s" still reads sensibly.
         base = pathlib.Path(args.sparc).name
@@ -705,7 +708,10 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return 2
 
-    if args.receipt:
+    if args.fingerprint:
+        from . import fingerprint as fp_mod
+        print(fp_mod.encode(res.report, res.verdict))
+    elif args.receipt:
         print(sets_mod.receipt(res))
     else:
         print(sets_mod.render(res))
@@ -713,6 +719,24 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         import json
         print(json.dumps(_analysis_dict(res), indent=2))
     return 0 if res.ok else 2
+
+
+def cmd_decode(args: argparse.Namespace) -> int:
+    """Unpack a fingerprint code typed back from the air-gapped machine."""
+    from . import fingerprint as fp_mod
+
+    try:
+        d = fp_mod.decode(args.code)
+    except ValueError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        import json
+        print(json.dumps(d, indent=2))
+    else:
+        print(fp_mod.describe(args.code))
+    return 0 if d["verdict"] == "PASS" else 2
 
 
 def _analysis_dict(res) -> dict:
@@ -841,6 +865,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--receipt", action="store_true",
                     help="print one short line instead of the full report "
                          "(for retyping by hand from another machine)")
+    sp.add_argument("--fingerprint", action="store_true",
+                    help="print a 28-hex-char code that encodes the whole "
+                         "diagnosis; decode it with 'f77port decode'")
     sp.set_defaults(func=cmd_compare)
 
     # -- normalize --------------------------------------------------------
@@ -908,7 +935,24 @@ outputs:
     sp.add_argument("--receipt", action="store_true",
                     help="print one short line instead of the full report "
                          "(for retyping by hand from another machine)")
+    sp.add_argument("--fingerprint", action="store_true",
+                    help="print a 28-hex-char code that encodes the whole "
+                         "diagnosis; decode it with 'f77port decode'")
     sp.set_defaults(func=cmd_analyze)
+
+    # -- decode -----------------------------------------------------------
+    sp = sub.add_parser(
+        "decode", help="unpack a --fingerprint code back into a diagnosis",
+        description="The target machine is air-gapped: assembly cannot be "
+                    "copied back, but a 28-hex-char code can be typed. This "
+                    "turns that code back into the verdict, the leak classes "
+                    "and the deviation that produced it.",
+        formatter_class=_Formatter)
+    sp.add_argument("code", metavar="CODE",
+                    help="fingerprint as printed by --fingerprint, e.g. "
+                         "01E0-2514-413B-0000-0000-0000-9601")
+    sp.add_argument("--json", action="store_true", help="print the decoded dict")
+    sp.set_defaults(func=cmd_decode)
 
     # -- pair -------------------------------------------------------------
     sp = sub.add_parser(
