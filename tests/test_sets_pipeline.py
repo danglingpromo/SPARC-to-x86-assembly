@@ -192,3 +192,73 @@ class TestRender:
 
     def test_render_of_a_bare_result_does_not_crash(self, tmp_path):
         assert "VERDICT" in sets.render(self._res(tmp_path))
+
+class TestGuardMustNotBeSilentlySkipped:
+    """A declined MXCSR guard has to be visible, and has to fail the run.
+
+    Seen in practice: `improve` printed PASS, the object shipped without the
+    guard, and `grep -c mxcsr` on the normalized assembly returned 0. The guard
+    notes existed but nothing printed them, so a partially-normalized object
+    looked verified.
+
+    The guard matters because a caller with FTZ/DAZ set makes x86 flush a
+    subnormal result to zero, where SPARC produces the subnormal. Measured:
+    a/b = 1e-310 gives 000012688b70e62b with the guard and 0000000000000000
+    without it -- a wrong answer, with no diagnostic.
+    """
+
+    C_NOFP = (
+        "double f(double a, double b) { return a / b; }\n")
+
+    def _no_frame_pointer_listing(self, tmp_path):
+        """A listing with no %rbp prologue, which is what -O emits."""
+        asm = tmp_path / "nofp.s"
+        # The red zone is already in use, which is what made normalization
+        # decline: it cannot put the guard there without clobbering the
+        # compiler's own spill slot.
+        asm.write_text(
+            "\t.text\n"
+            "\t.globl\tf_\n"
+            "\tf_:\n"
+            "\tmovsd\t-16(%rsp), %xmm0\n"
+            "\tdivsd\t%xmm1, %xmm0\n"
+            "\tmovsd\t%xmm0, -16(%rsp)\n"
+            "\tret\n")
+        return asm
+
+    def test_guard_skipped_fails_the_verdict(self, tmp_path, fixtures_dir):
+        import shutil
+        d = tmp_path / "w"
+        d.mkdir()
+        shutil.copy(fixtures_dir / "sample.sparc.s", d / "t.sparc.s")
+        (d / "t.sparc.f").write_text((fixtures_dir / "trouble_sub.f").read_text())
+        (d / "t.x86.s").write_text(self._no_frame_pointer_listing(d).read_text())
+        res = sets.analyze(d, "t", sun_flags=["-g", "-O"], write=False)
+        assert res.verdict == "FAIL"
+        assert res.guard_missing
+        assert any("-fno-omit-frame-pointer" in p for p in res.problems)
+
+    def test_the_reason_names_the_flag(self, tmp_path, fixtures_dir):
+        import shutil
+        d = tmp_path / "w"
+        d.mkdir()
+        shutil.copy(fixtures_dir / "sample.sparc.s", d / "t.sparc.s")
+        (d / "t.sparc.f").write_text((fixtures_dir / "trouble_sub.f").read_text())
+        (d / "t.x86.s").write_text(self._no_frame_pointer_listing(d).read_text())
+        res = sets.analyze(d, "t", sun_flags=["-g", "-O"], write=False)
+        blob = " ".join(res.problems)
+        assert "MXCSR guard not inserted" in blob
+        assert "fno-omit-frame-pointer" in blob
+
+    def test_a_framed_listing_still_passes_and_gets_the_guard(
+            self, tmp_path, fixtures_dir):
+        import shutil
+        d = tmp_path / "w"
+        d.mkdir()
+        shutil.copy(fixtures_dir / "sample.sparc.s", d / "t.sparc.s")
+        shutil.copy(fixtures_dir / "sample.x86.s", d / "t.x86.s")
+        (d / "t.sparc.f").write_text((fixtures_dir / "trouble_sub.f").read_text())
+        res = sets.analyze(d, "t", sun_flags=["-g", "-O"])
+        assert res.verdict == "PASS", res.problems
+        assert not res.guard_missing
+        assert "mxcsr" in res.new_asm.read_text()
