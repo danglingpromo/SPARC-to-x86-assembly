@@ -248,6 +248,17 @@ def resolve(explicit_flags: list[str] | None = None,
         return validate(load_config(p)), str(p)
 
     # 1. explicit flags on the command line
+    #
+    # Explicit flags win over --preset. A preset is a convenience for "I do not
+    # want to type the flags"; it must never silently override flags the user
+    # did type. The old order checked the preset first, so
+    #   --sun="-g -O2 -KPIC" --preset solaris9-32
+    # quietly used the preset's -O and dropped the -O2, with no diagnostic.
+    if explicit_flags:
+        cfg = dict(MINIMAL_CONFIG)
+        cfg["sun_flags"] = list(explicit_flags)
+        return validate(_with_arch_mode(cfg, explicit_flags)), "command line"
+
     if preset:
         if preset not in PRESETS:
             raise ConfigError(
@@ -255,11 +266,6 @@ def resolve(explicit_flags: list[str] | None = None,
         cfg = dict(MINIMAL_CONFIG)
         cfg["sun_flags"] = list(PRESETS[preset]["sun_flags"])
         return validate(cfg), f"preset {preset}"
-
-    if explicit_flags:
-        cfg = dict(MINIMAL_CONFIG)
-        cfg["sun_flags"] = list(explicit_flags)
-        return validate(_with_arch_mode(cfg, explicit_flags)), "command line"
 
     # 2. environment
     env = os.environ.get(ENV_VAR)
