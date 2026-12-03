@@ -19,7 +19,7 @@ produced the shipped binaries. Sun's `-S` writes `foo.s` next to `foo.f`, so mov
 it:
 
 ```sh
-f77 -g -O -KPIC -DSYSV -S foo.f && mv foo.s foo.sparc.s
+f77 -g -O -KPIC -DSYSV -c foo.f -o foo.o && objdump -d foo.o > foo.sparc.s
 ```
 
 **Copy the production flags exactly — this is the one thing the tool cannot

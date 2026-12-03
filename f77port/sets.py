@@ -4,7 +4,8 @@ A "set" is a group of files sharing a base name and a fixed suffix pattern::
 
     <name>.sparc.f     Fortran source as built on Solaris 9 (optional)
     <name>.sparc.F     preprocessed Fortran source (optional)
-    <name>.sparc.s     SPARC assembly produced by Sun f77 -S   (REQUIRED)
+    <name>.sparc.s     SPARC assembly, disassembled from the Sun f77 .o
+                       (REQUIRED; see the recipe in analyze() below)
     <name>.x86.f       Fortran source for the x86 build (optional)
     <name>.x86.F       preprocessed Fortran source (optional)
     <name>.x86.s       x86-64 assembly (generated if absent)
@@ -309,10 +310,12 @@ def analyze(directory: pathlib.Path | str,
             f"  The SPARC assembly is the reference and cannot be generated on "
             f"this machine.\n"
             f"  On the Solaris 9 box run:\n"
-            f"    f77 -g -O -KPIC -DSYSV -S {name}.f\n"
-            f"  then rename the {name}.s it writes to {name}.sparc.s and copy "
-            f"it here.  Use the production flags exactly: with no -xarch, f77 "
-            f"emits 32-bit SPARC, and that word size must match your build.")
+            f"    f77 -g -O -KPIC -DSYSV -c {name}.f -o {name}.o\n"
+            f"    objdump -d {name}.o > {name}.sparc.s\n"
+            f"  Sun f77 has no -S (it rejects it), so the listing has to be "
+            f"disassembled from the object.  Use the production flags exactly: "
+            f"with no -xarch, f77 emits 32-bit SPARC, and that word size must "
+            f"match your build.")
 
     # --- 2. x86 listing: use it, or compile it --------------------------
     x86_asm = files.x86_asm
@@ -363,8 +366,9 @@ def analyze(directory: pathlib.Path | str,
                 res.problems.append(
                     f"{files.sparc_asm.name} is not assembly and no other "
                     f"listing was found in {files.directory} -- regenerate it "
-                    f"on the Solaris machine with 'f77 -g -O -KPIC -DSYSV -S "
-                    f"{name}.f' (no -o) and copy the .s here")
+                    f"on the Solaris machine with "
+                    f"'f77 -g -O -KPIC -DSYSV -c {name}.f -o {name}.o' then "
+                    f"'objdump -d {name}.o > {name}.sparc.s' and copy it here")
 
     # --- 4. normalize ---------------------------------------------------
     norm = norm_mod.normalize(x86_text,

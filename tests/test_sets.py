@@ -115,7 +115,10 @@ class TestAnalyzeSet:
             sets.analyze(tmp_path, "t")
         msg = str(exc.value)
         assert "missing t.sparc.s" in msg
-        assert "f77 -g -O -KPIC -DSYSV -S" in msg
+        # Sun f77 rejects -S, so the recipe must compile then disassemble.
+        assert "-c t.f -o t.o" in msg
+        assert "objdump -d t.o" in msg
+        assert "-S t.f" not in msg
         assert "-xarch=v9" not in msg
 
 

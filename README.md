@@ -96,7 +96,7 @@ Inputs in `./cases` (any subset; **`myTest.sparc.s` required**):
 
 | File | Role |
 |---|---|
-| `myTest.sparc.s` | **required** — SPARC reference (`f77 -g -O -KPIC -DSYSV -S`) |
+| `myTest.sparc.s` | **required** — SPARC reference (`f77 ... -c` then `objdump -d`) |
 | `myTest.x86.f` / `.x86.F` | compiled here if `myTest.x86.s` is absent |
 | `myTest.x86.s` | used as-is if present; never overwritten |
 | `myTest.sparc.f` / `.sparc.F` | informational only |
