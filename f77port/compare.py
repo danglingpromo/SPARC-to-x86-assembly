@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from collections import Counter
+import re
 
 from . import asmparse
 from .asmparse import Kind, Line, SPARC, X86
@@ -18,6 +19,9 @@ from .opclass import OpClass, FP_CLASSES, VARIANCE_CLASSES, classify
 class Histogram:
     counts: Counter = field(default_factory=Counter)
     total_fp: int = 0
+    #: Number of label definitions seen. Used to tell real assembly from text
+    #: that merely contains mnemonic-shaped words.
+    label_count: int = 0
 
     def add(self, cls: OpClass) -> None:
         self.counts[cls] += 1
@@ -41,6 +45,30 @@ class Histogram:
         return self.total_fp > 0 or any(
             self.counts.get(c, 0) for c in VARIANCE_CLASSES)
 
+    @property
+    def has_instructions(self) -> bool:
+        """True if anything classified as a real instruction.
+
+        A file whose every line lands in OTHER is not a listing -- that is what
+        prose, an object file or a build log look like. A file with only INT,
+        CALL and BRANCH ops *is* a listing; it simply does no floating-point
+        work, which is a perfectly normal thing for e.g. a date routine.
+        Conflating the two would report valid integer code as unreadable.
+        """
+        return any(n for c, n in self.counts.items() if c is not OpClass.OTHER)
+
+    @property
+    def has_listing_structure(self) -> bool:
+        """True if this looks like assembly at all, not just keyword-shaped text.
+
+        Prose can produce a handful of INT classifications by accident ('not',
+        'and', 'or' are x86 mnemonics), so counting instructions alone lets junk
+        through. Real compiler output always has labels -- a function entry at
+        minimum. Requiring both labels and instructions is what separates a
+        listing from a page of text that happens to contain English words.
+        """
+        return self.label_count > 0 and self.has_instructions
+
     def fp_only(self) -> dict[OpClass, int]:
         return {c: n for c, n in self.counts.items() if c in FP_CLASSES}
 
@@ -48,6 +76,9 @@ class Histogram:
 def histogram(lines: list[Line], dialect: str) -> Histogram:
     h = Histogram()
     for ln in lines:
+        if ln.kind is Kind.LABEL:
+            h.label_count += 1
+            continue
         if ln.kind is not Kind.INSTR:
             continue
         cls = classify(dialect, ln.mnemonic, ln.operands)
@@ -288,6 +319,10 @@ class Report:
     #: rather than assembly. A wrapper that redirects the compiler's stdout into
     #: the .s file produces exactly this.
     build_log: str = ""
+    #: True when both files are valid listings but neither performs any
+    #: floating-point work. That is a clean result, not a parse failure: a date
+    #: routine or a string handler legitimately has no FP in it.
+    no_fp: bool = False
 
     @property
     def expect_hint(self) -> str:
@@ -316,9 +351,23 @@ class Report:
         ``-`` when no loop was found. Leaks are named, not counted, because the
         presence of ``fma`` is the actionable fact and its count is not.
         """
-        verdict = "EMPTY" if self.empty else (
+        # The verdict must reflect the input, not just the arithmetic. A file that is
+        # a build log, a binary, Fortran source, or the wrong dialect cannot
+        # produce a meaningful ratio comparison, so it must never be called PASS
+        # even though every metric below is vacuously satisfied.
+        bad_input = bool(self.empty or self.swapped or self.wrong_lang
+                         or self.binary or self.build_log)
+        verdict = "EMPTY" if bad_input else (
             "PASS" if self.ratios.ok and self.leaks.clean else "FAIL")
         parts = [f"{name}:" if name else "report:", verdict]
+
+        # Valid listing, no floating-point work. Nothing to reconcile, and
+        # nothing to fear: say so plainly instead of implying a parse failure.
+        if self.no_fp:
+            parts += ["nofp=1",
+                      "note=no floating-point ops in either listing; nothing to "
+                      "reconcile"]
+            return " ".join(parts)
 
         # A one-sided zero means that file is not what it claims to be. Saying
         # "mix=clean dev=0.500(fadd)" here is worse than useless: it reads like
@@ -467,8 +516,9 @@ def _looks_like_build_log(lines: list[Line]) -> bool:
     file. The result has no instructions at all, so it parses to nothing and the
     tool reports the file as unparsed without saying why.
     """
-    markers = ("rc=", "returncode", "warning:", "error:", "note:",
-               "command line", "compiling", "f77 ", "gfortran ", "gcc ")
+    markers = ("_rc=", "returncode", "rc=", "warning:", "error:", "note:",
+               "command line", "compiling", "f77 ", "gfortran ", "gcc ",
+               "compilation", "exit code")
     hits = 0
     for ln in lines:
         raw = ln.raw.strip()
@@ -476,9 +526,17 @@ def _looks_like_build_log(lines: list[Line]) -> bool:
             continue
         low = raw.lower()
         for m in markers:
-            if low.startswith(m) or f" {m}" in low:
+            # Only match at the start of a line: a warning quoted inside a
+            # symbol name or string literal must not make a listing look like a
+            # log.
+            if low.startswith(m):
                 hits += 1
                 break
+        else:
+            # Wrapper scripts name their status fields variously:
+            # sparc_compile_rc=0, x86_rc=0, rc=0 ...
+            if re.match(r"^[a-z_][a-z0-9_]*_?(rc|status|result)=", low):
+                hits += 1
         if hits >= 2:
             return True
     return False
@@ -526,6 +584,7 @@ _FORTRAN_MARKERS = (
 def _looks_like_fortran(lines: list[Line]) -> bool:
     """True if the text reads as Fortran source rather than an assembly listing."""
     hits = 0
+    seen_long = 0
     for ln in lines:
         raw = ln.raw.strip().lower()
         if not raw or raw[0] in "c*!#":
@@ -533,8 +592,12 @@ def _looks_like_fortran(lines: list[Line]) -> bool:
         head = raw.split()[0].rstrip("(:,")
         if head in _FORTRAN_MARKERS:
             hits += 1
-            if hits >= 2:
-                return True
+        # Fortran statements run long; assembler mnemonics do not. Requiring a
+        # few long lines stops two-word junk from passing as source.
+        if len(raw.split()) >= 5:
+            seen_long += 1
+        if hits >= 2 and seen_long >= 2:
+            return True
     return False
     """First meaningful token in a listing, for diagnosing a wrong file.
 
@@ -579,12 +642,15 @@ def build_report(sparc_text: str, x86_text: str) -> Report:
     if s_loop and x_loop:
         loop_ratios = compare_ratios(histogram(s_loop.lines, SPARC),
                                      histogram(x_loop.lines, X86))
-    empty = not sh.has_fp_evidence and not xh.has_fp_evidence
+    # "Cannot parse" and "no floating-point work" are different findings. Only
+    # the first is a problem with the supplied files; the second is a valid
+    # result that means there is nothing to reconcile here.
+    empty = (not sh.has_listing_structure and not xh.has_listing_structure)
     if empty:
         empty_side = "both"
-    elif not sh.has_fp_evidence:
+    elif not sh.has_listing_structure:
         empty_side = "sparc"
-    elif not xh.has_fp_evidence:
+    elif not xh.has_listing_structure:
         empty_side = "x86"
     else:
         empty_side = ""
@@ -625,6 +691,14 @@ def build_report(sparc_text: str, x86_text: str) -> Report:
         elif histogram(x_lines, SPARC).total_fp > 0:
             swapped = "x86-is-sparc"
 
+    # Both files are real listings, neither performs a floating-point operation.
+    # Requires that neither side merely *looked* odd (log/binary/wrong language),
+    # otherwise a garbage file that happens to classify as INT would slip through
+    # as a clean result.
+    no_fp = (not empty_side and not swapped and not wrong_lang and not binary
+             and not build_log
+             and not sh.has_fp_evidence and not xh.has_fp_evidence)
+
     first = "-"
     if (empty_side == "sparc" or swapped == "sparc-is-x86"
             or wrong_lang == "sparc" or binary == "sparc"
@@ -636,4 +710,5 @@ def build_report(sparc_text: str, x86_text: str) -> Report:
     elif empty_side == "both" or build_log == "both":
         first = _first_token(s_lines)
     return Report(sh, xh, leaks, ratios, s_loop, x_loop, loop_ratios, empty,
-                  empty_side, first, swapped, wrong_lang, binary, build_log)
+                  empty_side, first, swapped, wrong_lang, binary, build_log,
+                  no_fp)

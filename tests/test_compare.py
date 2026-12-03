@@ -231,6 +231,38 @@ class TestWrongFileDiagnosis(unittest.TestCase):
         # Must not pretend to have compared ratios.
         self.assertNotIn("dev=", line)
 
+    def test_integer_only_code_is_a_clean_pass(self):
+        """A date routine has no FP in it. That is valid, not unparseable.
+
+        The first version of the emptiness test equated 'zero FP operations'
+        with 'not a listing', which reported perfectly good integer code as
+        unreadable.
+        """
+        asm = (".globl mydate_\n"
+               "mydate_:\n"
+               "\tpushq %rbp\n"
+               "\tmovq %rsp, %rbp\n"
+               "\tcall idate_\n"
+               "\tpopq %rbp\n"
+               "\tret\n")
+        rep = compare.build_report(asm, asm)
+        self.assertTrue(rep.no_fp)
+        self.assertEqual(rep.empty_side, "")
+        self.assertIn("nofp=1", rep.receipt("d"))
+        self.assertNotIn("unparsed", rep.receipt("d"))
+
+    def test_prose_is_not_a_listing(self):
+        """Prose classifies as INT by accident ('not', 'and', 'or' are x86).
+
+        Without requiring label structure, a page of text passed as a clean
+        no-FP result.
+        """
+        prose = "not asm at all\n###\n%d%d%d\nthe and or of it\n"
+        rep = compare.build_report(prose, prose)
+        self.assertFalse(rep.no_fp)
+        self.assertEqual(rep.empty_side, "both")
+        self.assertIn("unparsed", rep.receipt("p"))
+
     def test_build_log_is_named(self):
         """A wrapper that redirects compiler output into the .s file.
 
