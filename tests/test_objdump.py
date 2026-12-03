@@ -70,6 +70,49 @@ class TestObjdumpMnemonics(unittest.TestCase):
             __import__("f77port.opclass", fromlist=["OpClass"]).OpClass.FADD), 2)
 
 
+class TestObjdumpLoops(unittest.TestCase):
+    """objdump has no labels at branch targets, so loops must be recovered.
+
+    real output:  5c:  12 4f ff f8     bne  %icc, 3c <saxpy_+0x3c>
+
+    There is no line labelled "3c". Every loop detector matches a branch target
+    to a label, so without synthesising .L3c the listing appears to contain no
+    loops at all -- a genuine SAXPY disassembly reported "loop bodies: 0".
+    """
+
+    LOOP = """\
+00000000 <f_>:
+   0:   9d e3 bf a0     save  %sp, -96, %sp
+   4:   91 a3 09 48     fmuld  %f12, %f8, %f8
+   8:   91 a2 88 48     faddd  %f10, %f8, %f8
+   c:   12 4f ff fe     bne  %icc, 4 <f_+0x4>
+  10:   82 00 60 08     add  %g1, 8, %g1
+  14:   81 cf e0 08     return  %i7 + 8
+"""
+
+    def test_function_label_recognised(self):
+        labels = [ln.label for ln in _lines(self.LOOP)
+                  if ln.kind is asmparse.Kind.LABEL]
+        self.assertIn("f_", labels)
+
+    def test_backward_branch_target_gets_a_label(self):
+        labels = [ln.label for ln in _lines(self.LOOP)
+                  if ln.kind is asmparse.Kind.LABEL]
+        self.assertIn(".L4", labels, labels)
+
+    def test_loop_body_is_found(self):
+        bodies = compare.loop_bodies(_lines(self.LOOP), asmparse.SPARC)
+        self.assertEqual(len(bodies), 1, bodies)
+        self.assertEqual(bodies[0].fp_count, 2)
+
+    def test_branch_target_strips_the_symbol_annotation(self):
+        lines = _lines(self.LOOP)
+        br = [ln for ln in lines
+              if ln.kind is asmparse.Kind.INSTR and ln.mnemonic == "bne"]
+        self.assertEqual(len(br), 1)
+        self.assertEqual(compare._branch_target(br[0], asmparse.SPARC), ".L4")
+
+
 class TestObjdumpDoesNotBreakNormalAssembly(unittest.TestCase):
     """The regex must not swallow ordinary `f77 -S` output."""
 

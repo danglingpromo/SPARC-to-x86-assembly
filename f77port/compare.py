@@ -106,7 +106,17 @@ def _branch_target(ln: Line, dialect: str) -> str | None:
     if dialect == SPARC:
         for op in ln.operands:
             op = op.strip()
-            if op and not op.startswith("%") and not op[0].isdigit():
+            if not op or op.startswith("%"):
+                continue
+            # objdump prints the target as "3c <saxpy_+0x3c>". Take the
+            # address and map it to the synthetic .L3c label.
+            m = re.match(r"^([0-9a-fA-F]+)\s+<", op)
+            if m:
+                return f".L{m.group(1).lower()}"
+            # A plain numeric target (hand-written disassembly).
+            if re.match(r"^[0-9a-fA-F]+$", op):
+                return f".L{op.lower()}"
+            if not op[0].isdigit():
                 return op
         return None
     # x86 AT&T: target is last operand
