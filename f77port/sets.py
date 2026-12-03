@@ -137,6 +137,14 @@ class AnalysisResult:
     #: between "your file is wrong, fix it" and "the listing is sitting right
     #: there under the compiler's default name".
     candidate_listings: list[str] = field(default_factory=list)
+    #: True when normalization wanted to insert an MXCSR guard and could not.
+    #:
+    #: The guard is what stops a caller that has FTZ/DAZ set from flushing a
+    #: subnormal result to zero -- a wrong answer with no diagnostic. When the
+    #: compiler omitted the frame pointer there is nowhere safe to put it, so
+    #: normalization declines and says why in a note. That note used to be
+    #: dropped: the report said PASS and the object shipped without the guard.
+    guard_missing: bool = False
     #: True when no x86 listing was supplied and no compiler could be found to
     #: make one. That is a distinct failure from "the SPARC file is a log" and
     #: the two get confused when only the verdict is visible.
@@ -407,6 +415,27 @@ def analyze(directory: pathlib.Path | str,
     if norm.verify is not None and not norm.verify.ok:
         res.verdict = "FAIL"
         res.problems.extend(norm.verify.problems)
+        return res
+
+    # A guard that normalization declined to insert is not a cosmetic gap: it
+    # is the difference between a subnormal result and a silent zero when the
+    # caller has FTZ/DAZ set. Reporting PASS here would hand the caller an
+    # object that looks verified and is missing a protection the tool meant to
+    # add, so it is surfaced as a problem and it fails the verdict.
+    gr = norm.guard
+    if gr is not None and getattr(gr, "guards_inserted", 0) == 0:
+        res.guard_missing = True
+        res.problems.append(
+            "MXCSR guard not inserted: the x86 listing has no frame pointer to "
+            "anchor it, so normalization declined. Regenerate that listing "
+            "with -fno-omit-frame-pointer added to your Fortran flags "
+            "(the f77port audit set already includes it; a hand-written "
+            "Makefile usually does not). Without the guard a caller that sets "
+            "FTZ/DAZ makes x86 flush a subnormal result to zero where SPARC "
+            "produces the subnormal -- a wrong answer with no diagnostic.")
+        for note in getattr(gr, "notes", ()):
+            res.problems.append(f"guard: {note}")
+        res.verdict = "FAIL"
         return res
 
     # instruction-class deltas between the original and the new listing
