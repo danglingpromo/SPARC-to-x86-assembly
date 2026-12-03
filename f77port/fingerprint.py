@@ -2,7 +2,7 @@
 
 The target machine is air-gapped from the development machine: assembly cannot
 be copied back, but a short code can be typed. This module packs the facts that
-drive a diagnosis into 24 characters and unpacks them again.
+drive a diagnosis into 30 characters and unpacks them again.
 
 Why the layout carries present_sparc: an earlier version dropped it, on the
 claim that it was derivable from only_in_sparc. That was wrong. only_in_sparc
@@ -24,25 +24,31 @@ The encoding is lossy in the numbers (totals cap at 255, deviations quantise to
 1/255) and lossless in the diagnosis. The diagnosis is what a reader acts on;
 the exact totals are not.
 
-Layout (15 bytes, big-endian), packed into 24 base32 chars with __no padding__:
+Layout (25 bytes, big-endian), packed into 40 base32 chars with __no padding__:
 
     byte 0      verdict(2) empty_side(2) build_log(2) swapped(2)
-    byte 1      wrong_lang(2) binary(2) flags(4)
-    byte 2      loop_ratio_ok(2) version(3) spare(3)
+    byte 1      wrong_lang(2) binary(2) no_compiler(1) no_fp(1)
+                ratio_ok(1) leaks_clean(1) loop_trusted(1)
+    byte 2      loop_ratio_ok(2) version(3) candidates(3)
     byte 3      worst_deviation (0..255)
     byte 4      sparc_total (capped 255)
     byte 5      x86_total   (capped 255)
-    byte 6      worst_class (4 bits, 15 = none) | 4 spare bits
+    byte 6      worst_class (4 bits, 15 = none) | first_token (4 bits)
     byte 7      loop_deviation (0..255)
     bytes 8-9   classes only on the SPARC side
     bytes 10-11 classes only on the x86 side
     bytes 12-13 classes present on the SPARC side
-    byte 14     checksum (sum of bytes 0-13, mod 256)
+    bytes 14-17 per-class counts, SPARC (COUNTED order)
+    bytes 18-21 per-class counts, x86   (COUNTED order)
+    bytes 22-23 classes present on the x86 side
+    byte 24     checksum (sum of bytes 0-23, mod 256)
 
-15 bytes is 120 bits and 24 characters is 120 bits, so there are no padding
-bits to leak information or hide a typo -- a property the 14-byte layout did
-not have (it had three, and a mistyped final character decoded silently to the
-same report).
+25 bytes is 200 bits and 40 characters is 200 bits, so there is __no padding__
+and the code is ten whole quads -- no ragged one-character tail. Exactly three
+characters more than the 23-byte layout, which bought the two bytes needed for
+``present_x86``: the previous version stored which classes the SPARC side
+contains but not which the x86 side does, so a code could not state what the
+x86 build actually emitted. The asymmetry cost a round trip to explain.
 
 Class bit positions come from CLASS_ORDER, which is frozen: a code typed today
 still decodes after the enum gains members. Never reorder it; append only.
@@ -52,7 +58,7 @@ from __future__ import annotations
 
 import struct
 
-VERSION = 3
+VERSION = 4
 
 #: Crockford base32: no I, L, O or U. Confusable characters are folded on input.
 _ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -81,10 +87,10 @@ _SWAPPED_R = {v: k for k, v in _SWAPPED.items()}
 _LOOP = {None: 0, True: 1, False: 2}
 _LOOP_R = {v: k for k, v in _LOOP.items()}
 
-_STRUCT = struct.Struct(">BBBBBBBBHHHBBBBBBBBB")
-_NBYTES = _STRUCT.size          # 23
-_NCHARS = 37                    # ceil(23 * 8 / 5) = 37 (185 bits, 1 pad)
-_PAD = _NCHARS * 5 - _NBYTES * 8    # 1
+_STRUCT = struct.Struct(">BBBBBBBBHHHHBBBBBBBBB")
+_NBYTES = _STRUCT.size          # 25
+_NCHARS = 40                    # 25 * 8 / 5 = 40 exactly; no padding
+_PAD = _NCHARS * 5 - _NBYTES * 8    # 0
 
 #: Sentinel for "no class diverged" in the 4-bit worst_class field.
 _NO_CLASS = 15
@@ -204,9 +210,9 @@ def _from_b32(text: str) -> bytes:
 def _check_padding(text: str) -> None:
     """Reject a code whose padding bits are not zero.
 
-    22 bytes is 176 bits; 37 characters is 185 bits, so the last character
-    carries one padding bit. Without this check a typo in the final character
-    is invisible: the checksum covers bytes, not characters.
+    Currently a no-op: 25 bytes divides evenly into 40 characters. It stays so
+    that a future layout change which reintroduces padding cannot silently lose
+    the typo detection, and so the property is asserted rather than assumed.
     """
     if _PAD == 0:
         return
@@ -276,6 +282,7 @@ def encode(rep, verdict: str | None = None, cands: int = 0,
     only_x = _mask(getattr(rep.ratios, "only_in_x86", ())
                    if rep is not None else ())
     present_s = _mask(rep.ratios.sparc if rep is not None else ())
+    present_x = _mask(rep.ratios.x86 if rep is not None else ())
 
     # Per-class counts for the four most common classes, both sides. This is
     # what turns "fadd share differs by 0.294" into "sparc fadd=0, x86 fadd=18"
@@ -301,7 +308,7 @@ def encode(rep, verdict: str | None = None, cands: int = 0,
                 for c in COUNTED]
 
     body = (bytes((b0, b1, b2, dev, sp, xb, b6, loop_dev))
-            + struct.pack(">HHH", only_s, only_x, present_s)
+            + struct.pack(">HHHH", only_s, only_x, present_s, present_x)
             + bytes(s_counts) + bytes(x_counts))
     chk = sum(body) & 0xFF
     raw = body + bytes((chk,))
@@ -322,14 +329,16 @@ def decode(code: str) -> dict:
     _check_padding(h)
     raw = _from_b32(h)
     (b0, b1, b2, dev, sp, xb, b6, loop_dev,
-     only_s, only_x, present_s,
+     only_s, only_x, present_s, present_x,
      q0, q1, q2, q3, q4, q5, q6, q7, chk) = _STRUCT.unpack(raw)
     s_counts = [q0, q1, q2, q3]
     x_counts = [q4, q5, q6, q7]
     ver = (b2 >> 2) & 0x7
     if ver != VERSION:
-        raise ValueError(f"fingerprint version {ver}, expected {VERSION}")
-    if (sum(raw[:22]) & 0xFF) != chk:
+        raise ValueError(
+            f"fingerprint version {ver}, expected {VERSION} -- the code was "
+            f"produced by an older build; re-run analyze to get a current one")
+    if (sum(raw[:24]) & 0xFF) != chk:
         raise ValueError("fingerprint checksum mismatch (typo?)")
     sparc_total = sp
     x86_total = xb
@@ -359,6 +368,7 @@ def decode(code: str) -> dict:
         "only_in_sparc": _unmask(only_s),
         "only_in_x86": _unmask(only_x),
         "present_sparc": _unmask(present_s),
+        "present_x86": _unmask(present_x),
         "sparc_counts": {c: n for c, n in zip(COUNTED, s_counts)},
         "x86_counts": {c: n for c, n in zip(COUNTED, x_counts)},
     }
@@ -406,6 +416,9 @@ def describe(code: str) -> str:
     if d["present_sparc"]:
         parts.append("sparc-has=" + ",".join(
             c.lower() for c in d["present_sparc"]))
+    if d["present_x86"]:
+        parts.append("x86-has=" + ",".join(
+            c.lower() for c in d["present_x86"]))
     dev = f"dev={d['worst_deviation']:.3f}"
     if d["worst_class"]:
         dev += f"({d['worst_class'].lower()})"

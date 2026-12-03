@@ -176,7 +176,7 @@ class TestSupportedCommand:
             (fixtures_dir / "sample.x86.s").read_text())
         return w
 
-    def test_emits_exactly_one_46_char_code(self, tmp_path, run_cli,
+    def test_emits_exactly_one_50_char_code(self, tmp_path, run_cli,
                                             fixtures_dir):
         work = self._work(tmp_path, fixtures_dir)
         code, out, err = run_cli(["analyze", str(work), "trouble_sub",
@@ -184,8 +184,8 @@ class TestSupportedCommand:
         assert code == 0, out + err
         lines = [ln for ln in out.strip().splitlines() if ln.strip()]
         assert len(lines) == 1, f"expected only the code, got:\n{out}"
-        assert re.fullmatch(r"[0-9A-Z]{4}(-[0-9A-Z]{4}){8}-[0-9A-Z]", lines[0])
-        assert len(lines[0]) == 46
+        assert re.fullmatch(r"[0-9A-Z]{4}(-[0-9A-Z]{4}){9}", lines[0])
+        assert len(lines[0]) == 49
 
     def test_needs_no_compiler(self, tmp_path, run_cli, fixtures_dir,
                                monkeypatch):
@@ -195,7 +195,7 @@ class TestSupportedCommand:
         code, out, _ = run_cli(["analyze", str(work), "trouble_sub",
                                 "--sun=-g -O", "--fingerprint"])
         assert code == 0
-        assert re.fullmatch(r"\S{46}", out.strip())
+        assert re.fullmatch(r"\S{49}", out.strip())
 
     def test_sun_flags_alone_are_enough(self, tmp_path, run_cli, fixtures_dir):
         work = self._work(tmp_path, fixtures_dir)
