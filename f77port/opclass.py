@@ -90,7 +90,11 @@ _SPARC_PACKED = {
 }
 
 _SPARC_BRANCH = {
-    "ba", "bn", "be", "bne", "bg", "bge", "bl", "ble", "bgu", "bleu",
+    # Solaris ``dis`` prints an unconditional branch as ``b``; GNU as prefers
+    # ``ba``. Both are the same instruction, and ``b`` has no other meaning in
+    # SPARC, so it belongs here. Without it a dis listing's back-edge counted
+    # as INT and every loop detector found nothing.
+    "b", "ba", "bn", "be", "bne", "bg", "bge", "bl", "ble", "bgu", "bleu",
     "bneg", "bpos", "bcs", "bcc", "bvs", "bvc", "bz", "bgeu", "blu",
     "ret", "retl", "jmpl", "t", "ta", "sir",
 }

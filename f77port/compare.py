@@ -113,6 +113,10 @@ def _branch_target(ln: Line, dialect: str) -> str | None:
             m = re.match(r"^([0-9a-fA-F]+)\s+<", op)
             if m:
                 return f".L{m.group(1).lower()}"
+            # Solaris dis prints a bare 0x-prefixed target: "ba 0x0000001c".
+            m = re.match(r"^0x([0-9a-fA-F]+)$", op)
+            if m:
+                return f".L{m.group(1).lower()}"
             # A plain numeric target (hand-written disassembly).
             if re.match(r"^[0-9a-fA-F]+$", op):
                 return f".L{op.lower()}"

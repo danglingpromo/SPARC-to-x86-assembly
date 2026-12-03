@@ -1,9 +1,11 @@
 ! SPARC reference, captured as objdump -d output.
 !
-! This is what the target machine can actually produce: the Sun f77 there
-! rejects -S, so the listing is made as  f77 -c  then  objdump -d.
-! It is genuine output from sparc64-linux-gnu-gfortran -m32 -O compiled from
-! sample.f, not a hand-written approximation.
+! NOTE: the target machine cannot produce this format -- Solaris has no objdump.
+! The real reference there comes from `dis`, which prints `0x00000000: 9de3bfa0
+! mnemonic operands` instead. See fixtures/dis.sparc.s for that, and test_dis.py
+! for the end-to-end path. This file is kept because objdump output is what the
+! development machine can generate from sparc64-linux-gnu-gfortran, and the
+! parser must handle both.
 !
 ! Format the parser must handle: address, raw instruction bytes, mnemonic.
 !

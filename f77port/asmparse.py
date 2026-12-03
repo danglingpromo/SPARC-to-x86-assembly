@@ -21,6 +21,24 @@ _SPARC_REG = re.compile(
 
 _LABEL_RE = re.compile(r"^\s*([.$\w][\w.$]*)\s*:\s*(.*)$")
 
+#: Solaris ``dis`` output line.
+#:
+#: Solaris has no objdump; the standard disassembler is ``dis``, which prints::
+#:
+#:     0x00000000:       9de3bfa0   save       %sp, -96, %sp
+#:
+#: The address carries an ``0x`` prefix and the instruction word is a single
+#: packed hex value rather than space-separated bytes. Without this rule the
+#: hex word is taken for the mnemonic, so every instruction classifies as OTHER
+#: and a perfectly good Solaris disassembly reports as "unparsed" -- the same
+#: class of failure the objdump rule exists to prevent.
+_DIS = re.compile(
+    r"^\s*0x([0-9a-fA-F]+):\s+"       # 0x-prefixed address
+    r"(?:[0-9a-fA-F]{8}\s+)?"         # packed instruction word
+    r"(?P<mnemonic>[A-Za-z][A-Za-z0-9_.]*)"
+    r"[\s]*(?P<operands>.*)$"
+)
+
 
 class Kind(Enum):
     BLANK = "blank"
@@ -97,12 +115,17 @@ def _synth_objdump_labels(lines: list["Line"]) -> list["Line"]:
             m = re.match(r"^([0-9a-fA-F]+)\s+<", op.strip())
             if m:
                 targets.add(m.group(1).lower())
+                continue
+            # dis prints a bare 0x-prefixed target: "ba 0x0000001c".
+            m = re.match(r"^0x([0-9a-fA-F]+)$", op.strip())
+            if m:
+                targets.add(m.group(1).lower())
     if not targets:
         return lines
     out: list[Line] = []
     for ln in lines:
         if ln.kind is Kind.INSTR:
-            m = re.match(r"^\s*([0-9a-fA-F]+):", ln.raw)
+            m = re.search(r"^\s*(?:0x)?([0-9a-fA-F]+):", ln.raw)
             if m and m.group(1).lower() in targets:
                 name = f".L{m.group(1).lower()}"
                 out.append(Line(name + ":", Kind.LABEL, label=name,
@@ -147,10 +170,10 @@ def _parse_line(raw: str, dialect: str, lineno: int) -> Line:
     if m_fn:
         return Line(raw, Kind.LABEL, label=m_fn.group(1), lineno=lineno)
 
-    # objdump -d disassembly, checked before the label rule because "0:" looks
-    # exactly like a numeric label. Without this the address became the label
-    # and the first instruction byte became the mnemonic.
-    if _OBJDUMP.match(raw):
+    # dis / objdump disassembly, checked before the label rule because "0:"
+    # looks exactly like a numeric label. Without this the address became the
+    # label and the first instruction byte became the mnemonic.
+    if _DIS.match(raw) or _OBJDUMP.match(raw):
         ln = _parse_instr(stripped, dialect, lineno)
         ln.raw = raw
         return ln
@@ -217,6 +240,19 @@ _OBJDUMP_LABEL = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$")
 
 
 def _parse_instr(body: str, dialect: str, lineno: int) -> Line:
+    # Both disassembler formats are tried here too: this function is the one
+    # that actually tokenises, so a caller that has already detected a
+    # disassembly line still lands here. Matching only _OBJDUMP meant the dis
+    # form fell through to the naive split and the address became the mnemonic.
+    #
+    # The two patterns put the mnemonic in different groups (dis has no byte
+    # group), so each is read by name rather than by index -- a shared index is
+    # exactly how the wrong token became the mnemonic in the first place.
+    m = _DIS.match(body)
+    if m:
+        mnemonic, rest = m.group("mnemonic"), m.group("operands")
+        return Line(body, Kind.INSTR, mnemonic=mnemonic.lower(),
+                    operands=_split_operands(rest), lineno=lineno)
     m = _OBJDUMP.match(body)
     if m:
         mnemonic, rest = m.group(1), m.group(2)
