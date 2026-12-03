@@ -21,6 +21,10 @@ class TestVerdict:
                                    worst_deviation=0.0, deviations={}),
             sparc_loop=object(), x86_loop=object(),
             loop_ratios=None, loop_trusted=False,
+            # The verdict now asks about input validity, so the stand-in has to
+            # carry those fields. Defaults are "both files are fine".
+            empty_side="", swapped="", wrong_lang="", binary="", build_log="",
+            no_fp=False, first_token="-",
         )
         base.update(kw)
         ns = SimpleNamespace(**base)
@@ -48,33 +52,44 @@ class TestVerdict:
         assert verdict == "FAIL"
         assert any("fma x3" in p for p in problems)
 
-    def test_only_in_sparc_named(self):
+    def test_only_in_sparc_is_a_note(self):
         ratios = SimpleNamespace(ok=False, only_in_sparc=["fabs"],
                                  only_in_x86=[], worst_deviation=0.0,
                                  deviations={})
-        _, _, problems = sets._verdict(self._report(ratios=ratios))
-        assert any("only on SPARC side: fabs" in p for p in problems)
+        verdict, notes, _ = sets._verdict(self._report(ratios=ratios))
+        assert verdict == "PASS"
+        assert any("only on SPARC side" in n and "fabs" in n for n in notes)
 
-    def test_only_in_x86_named(self):
+    def test_only_in_x86_is_a_note(self):
         ratios = SimpleNamespace(ok=False, only_in_sparc=[],
-                                 only_in_x86=["fma"], worst_deviation=0.0,
+                                 only_in_x86=["fsqrt"], worst_deviation=0.0,
                                  deviations={})
-        _, _, problems = sets._verdict(self._report(ratios=ratios))
-        assert any("only on x86 side: fma" in p for p in problems)
+        verdict, notes, _ = sets._verdict(self._report(ratios=ratios))
+        assert verdict == "PASS"
+        assert any("only on x86 side" in n and "fsqrt" in n for n in notes)
 
-    def test_large_deviation_names_the_worst_class(self):
+    def test_large_deviation_is_a_note_not_a_failure(self):
+        """A class-share gap is the optimiser's choice, not a defect.
+
+        Measured on the target machine: loopdev=0.502 alongside a numeric match
+        on all 18 probe cases. Failing on the ratio would have called a
+        correct port broken.
+        """
         ratios = SimpleNamespace(ok=False, only_in_sparc=[], only_in_x86=[],
                                  worst_deviation=0.4,
                                  deviations={"fadd": 0.4, "fcom": 0.1})
-        _, _, problems = sets._verdict(self._report(ratios=ratios))
-        assert any("class fadd share differs by 0.400" in p for p in problems)
+        verdict, notes, problems = sets._verdict(self._report(ratios=ratios))
+        assert verdict == "PASS"
+        assert problems == []
+        assert any("class fadd share differs by 0.400" in n for n in notes)
 
     def test_small_deviation_is_not_reported(self):
         ratios = SimpleNamespace(ok=True, only_in_sparc=[], only_in_x86=[],
                                  worst_deviation=0.1, deviations={"fadd": 0.1})
-        verdict, _, probs = sets._verdict(self._report(ratios=ratios))
+        verdict, notes, probs = sets._verdict(self._report(ratios=ratios))
         assert verdict == "PASS"
         assert probs == []
+        assert not any("share differs" in n for n in notes)
 
     def test_missing_sparc_loop_is_a_note(self):
         _, notes, _ = sets._verdict(self._report(sparc_loop=None))

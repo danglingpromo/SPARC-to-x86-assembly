@@ -14,3 +14,10 @@ dist/
 # shipped fixtures -- ignored until they are reviewed and made self-contained.
 tests/fixtures/date_sub.f
 tests/fixtures/trouble_sub.f
+
+# Numeric probe: the generated driver and the reference captured on the target
+# machine are build artifacts, not sources. Derived from NAME.sparc.f, so they
+# sit beside it and would otherwise be committed by a blanket `git add -A`.
+*.numprobe.f
+*.numprobe.sparc.txt
+*.numprobe

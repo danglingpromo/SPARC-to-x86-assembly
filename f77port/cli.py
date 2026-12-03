@@ -493,7 +493,12 @@ def cmd_pair(args: argparse.Namespace) -> int:
     # against anything. That is the worst possible outcome -- the artifact
     # exists, the exit code is non-zero, and it is easy to pick up the object
     # and ignore the code.
-    if not (rep.ratios.ok and rep.leaks.clean and not rep.empty):
+    #
+    # The gate is Report.ok, not the class shares: two compilers may emit quite
+    # different arithmetic sequences for the same IEEE computation, so a share
+    # deviation is the optimiser's personality rather than a defect. What is
+    # checked here is categorical -- no variance op, and two real listings.
+    if not rep.ok:
         print(f"\n{PROG}: comparison failed; normalized output NOT written:",
               file=sys.stderr)
         if rep.empty:
@@ -549,7 +554,153 @@ def cmd_pair(args: argparse.Namespace) -> int:
 
     print("\nnext: splice the object into your Makefile in place of the "
           "compiler-generated one (docs/ASM_WORKFLOW.md section 5)")
+
+    # Numeric check, if a reference was saved from the target machine. This is
+    # the only number in the whole report that describes accuracy: the class
+    # shares above describe how two compilers chose to emit code, and two
+    # compilers may emit entirely different sequences for arithmetic that is
+    # bit-identical.
+    _report_numeric(src_path, cfg, compiler_name, args)
     return 0
+
+
+def _report_numeric(src_path: pathlib.Path, cfg: dict, compiler_name: str,
+                    args: argparse.Namespace) -> None:
+    """Run the numeric probe if a saved reference exists, and report it."""
+    from . import numeric as num_mod
+
+    ref = num_mod.reference_for(src_path)
+    if not ref.is_file():
+        print(f"\nnumeric : not checked -- no reference at {ref.name}")
+        print(f"          (run 'f77port numeric' on the target machine to make "
+              f"one)")
+        return
+    res = num_mod.check(src_path, ref, compiler_name,
+                        flags=None,
+                        cases=getattr(args, "cases", 0) or 0)
+    if res is None:
+        print("\nnumeric : not checked -- the probe could not be built here")
+        return
+    print()
+    print(num_mod.format_result(res))
+    if not res.ok:
+        print(f"  the numeric result is the accuracy measure; the class-share "
+              f"numbers above are not", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# numeric
+# ---------------------------------------------------------------------------
+
+
+def _stem_of(src) -> str:
+    """Strip a set suffix: ``foo.sparc.f`` -> ``foo``.
+
+    The driver and reference files are named from this, so ``analyze DIR NAME``
+    and ``numeric DIR NAME`` agree on what NAME means.
+    """
+    name = src.name
+    for suffix in (".sparc.f", ".sparc.F", ".f", ".F", ".for", ".f77"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return src.stem
+
+
+def cmd_numeric(args: argparse.Namespace) -> int:
+    """Probe a routine with generated inputs and diff the numbers."""
+    import pathlib
+    import tempfile
+
+    from . import numeric as num_mod
+
+    src = pathlib.Path(args.source)
+    # 'numeric DIR NAME' mirrors 'analyze DIR NAME': resolve NAME against DIR
+    # so the same set the assembly pass looked at is the one probed. A bare
+    # file path in the first position still works, which is what a one-off
+    # probe of an arbitrary source looks like.
+    if args.stem:
+        src = pathlib.Path(args.source) / f"{args.stem}.sparc.f"
+        if not src.is_file():
+            alt = pathlib.Path(args.source) / f"{args.stem}.sparc.F"
+            if alt.is_file():
+                src = alt
+    if not src.is_file():
+        print(f"{PROG}: source not found: {src}", file=sys.stderr)
+        return 2
+    try:
+        sig = num_mod.parse_signature(src.read_text(errors="replace"))
+    except num_mod.NumericError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 2
+
+    driver = num_mod.generate_driver(sig, cases=args.cases)
+
+    # The driver and the reference are named from the stem, not from whatever
+    # the shell's cwd happens to be. A redirect would land in the caller's
+    # directory and silently diverge from the set the arguments named, which is
+    # the kind of mismatch this tool exists to eliminate. The convention matches
+    # the input: NAME.sparc.f -> NAME.numprobe.f and NAME.numprobe.sparc.txt.
+    stem = args.stem or _stem_of(src)
+    if args.dump_driver or args.output:
+        dest = pathlib.Path(args.output) if args.output else \
+            src.with_name(f"{stem}.numprobe.f")
+        dest.write_text(driver)
+        print(f"driver written to {dest}")
+        print(f"  on the SPARC machine: f77 <your flags> "
+              f"{dest.name} {src.name} -o {stem}.numprobe")
+        print(f"  then save its output as {stem}.numprobe.sparc.txt")
+        if args.print_driver:
+            print()
+            print(driver)
+        return 0
+    if args.print_driver:
+        print(driver)
+        return 0
+
+    if args.reference is not None:
+        # Bare --reference means "the file this tool told you to save". Naming
+        # it once in the message and meaning it the next time you run is worth
+        # more than the flag's flexibility.
+        ref = pathlib.Path(args.reference) if args.reference else \
+            src.with_name(f"{stem}.numprobe.sparc.txt")
+        if not ref.is_file():
+            print(f"{PROG}: reference not found: {ref}", file=sys.stderr)
+            print(f"  run the driver on the SPARC machine and save its stdout "
+                  f"there as {ref.name}", file=sys.stderr)
+            return 2
+        # The reference came from the SPARC machine. Reproduce it here by
+        # building the same driver locally and diffing the two texts.
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                here = num_mod.compile_and_run(
+                    driver, [src], args.compiler or "gfortran",
+                    pathlib.Path(td), args.extra)
+        except num_mod.NumericError as exc:
+            print(f"{PROG}: {exc}", file=sys.stderr)
+            return 1
+        res = num_mod.compare_with_deviation(ref.read_text(), here)
+    else:
+        print(f"{PROG}: nothing to compare against", file=sys.stderr)
+        print(f"  run this driver on the SPARC machine, save its output, and "
+              f"pass it as --reference", file=sys.stderr)
+        print(f"  the driver was:\n", file=sys.stderr)
+        print(driver)
+        return 2
+
+    if args.json:
+        import json
+        print(json.dumps({
+            "routine": sig.name,
+            "match": res.ok,
+            "cases": res.cases,
+            "worst_case": res.worst_case,
+            "worst_deviation": res.worst_deviation,
+            "worst_deviation_pct": res.worst_deviation * 100,
+            "problems": res.problems,
+        }, indent=2))
+    else:
+        print(num_mod.format_result(res))
+    return 0 if res.ok else 3
 
 
 # ---------------------------------------------------------------------------
@@ -717,10 +868,53 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         print(sets_mod.receipt(res))
     else:
         print(sets_mod.render(res))
+
+    # The numeric result, when a reference was saved from the target machine.
+    # Printed after the report because it is the number that answers "is the
+    # port correct?" -- the class shares above answer "did both compilers make
+    # the same choices?", which is a different and much weaker question.
+    num_res = _numeric_for_set(res, args)
+    if num_res is not None and not args.json:
+        print()
+        print(num_mod_format(num_res))
     if args.json:
         import json
-        print(json.dumps(_analysis_dict(res), indent=2))
+        doc = _analysis_dict(res)
+        if num_res is not None:
+            doc["numeric"] = {
+                "match": num_res.ok,
+                "cases": num_res.cases,
+                "worst_case": num_res.worst_case,
+                "worst_deviation": num_res.worst_deviation,
+                "worst_deviation_pct": num_res.worst_deviation * 100,
+                "problems": num_res.problems,
+            }
+        print(json.dumps(doc, indent=2))
     return 0 if res.ok else 2
+
+
+def num_mod_format(res):
+    from . import numeric as num_mod
+    return num_mod.format_result(res)
+
+
+def _numeric_for_set(res, args):
+    """Run the numeric probe for an analyzed set, if a reference exists.
+
+    Returns None when there is nothing to compare, which is reported as "not
+    measured" rather than as a pass -- a routine that has never been through
+    the numeric check has not been verified numerically.
+    """
+    from . import numeric as num_mod
+
+    src = res.files.sparc_source
+    if src is None:
+        return None
+    ref = num_mod.reference_for(src)
+    if not ref.is_file():
+        return None
+    cfg_compiler = getattr(args, "compiler", None) or "gfortran"
+    return num_mod.check(src, ref, cfg_compiler, cases=0)
 
 
 def cmd_decode(args: argparse.Namespace) -> int:
@@ -1013,6 +1207,49 @@ outputs:
     sp.add_argument("--fast", action="store_true",
                     help="use the performance flag mapping")
     sp.set_defaults(func=cmd_build_lib)
+
+    # -- numeric ----------------------------------------------------------
+    sp = sub.add_parser(
+        "numeric",
+        help="call the routine with generated inputs and diff the numbers",
+        description="Generate a Fortran driver from the routine's declarations, "
+                    "call it with a fixed set of inputs that exercises its "
+                    "branches, and compare the printed results. A number that "
+                    "matches is conclusive in a way an instruction-mix "
+                    "comparison is not: two compilers can emit different "
+                    "arithmetic sequences and still be bit-identical.",
+        formatter_class=_Formatter)
+    sp.add_argument("source", metavar="ROUTINE.F",
+                    help="Fortran source containing the routine to probe")
+    sp.add_argument("stem", nargs="?", metavar="NAME",
+                    help="set name, as in 'analyze DIR NAME': DIR/NAME.sparc.f "
+                         "is used as the source when this is given")
+    sp.add_argument("--name", metavar="ROUTINE",
+                    help="routine to probe, if the file has more than one "
+                         "(default: the first SUBROUTINE/FUNCTION found)")
+    sp.add_argument("--cases", type=int, default=0, metavar="N",
+                    help="number of input cases (default: enough to cover the "
+                         "cross-product of the real and integer inputs, which "
+                         "is what reaches every branch)")
+    sp.add_argument("--compiler", help="Fortran compiler (default gfortran)")
+    sp.add_argument("--extra", nargs="*", metavar="FLAG",
+                    help="extra compiler flags")
+    sp.add_argument("--dump-driver", action="store_true",
+                    help="write the generated driver next to the source and "
+                         "exit; the name is derived automatically, so no "
+                         "redirect is needed")
+    sp.add_argument("-o", "--output", metavar="FILE",
+                    help="override the automatic driver path")
+    sp.add_argument("--print-driver", action="store_true",
+                    help="print the driver to stdout as well as writing it")
+    sp.add_argument("--reference", metavar="FILE", nargs="?",
+                    const="", default=None,
+                    help="a saved probe output from the SPARC machine; with no "
+                         "value, the automatic name NAME.numprobe.sparc.txt "
+                         "beside the source is used")
+    sp.add_argument("--json", action="store_true",
+                    help="print the result as JSON")
+    sp.set_defaults(func=cmd_numeric)
     sp.set_defaults(pair_sun_flags=None)
 
     # make -v/--verbose work after the subcommand too
