@@ -84,7 +84,7 @@ def run(*cmd, cwd=None, check=True):
     return r
 
 
-def build_guarded(d, source_name="n.c", norm_name="n.f77port.s"):
+def build_guarded(d, source_name="n.c", norm_name="n.new.x86.s"):
     """Compile C to asm with the audit flags, normalize, and write it back."""
     asm = d / "n.x86.s"
     run(GCC, "-O1", "-g", "-fno-omit-frame-pointer", "-ffp-contract=off",
@@ -98,7 +98,7 @@ def build_guarded(d, source_name="n.c", norm_name="n.f77port.s"):
     return res, norm
 
 
-def link_and_run(d, norm_name="n.f77port.s", run_src="run.c", exe="./run"):
+def link_and_run(d, norm_name="n.new.x86.s", run_src="run.c", exe="./run"):
     run(GCC, "-c", norm_name, "-o", "n.o", cwd=d)
     run(GCC, "-O2", "-fPIC", "-c", str(SHIM_C), "-o", "shim.o", cwd=d)
     run(GCC, "-o", exe.lstrip("./"), run_src, "n.o", "shim.o", "-lm", cwd=d)
@@ -139,7 +139,7 @@ class TestRuntimeBehaviour:
         build returned 2.65625 -- a silent wrong answer, the worst outcome for a
         numerics tool.
         """
-        text = (built / "n.f77port.s").read_text()
+        text = (built / "n.new.x86.s").read_text()
         instr = [(ln.mnemonic, [o.strip() for o in ln.operands])
                  for ln in asmparse.parse(text, asmparse.X86)
                  if ln.kind is asmparse.Kind.INSTR]
@@ -193,9 +193,9 @@ class TestStackArguments:
         res = normalize.normalize((tmp_path / "s.x86.s").read_text())
         assert res.verify.ok, res.verify.problems
         assert len(res.notes) == 0, f"guard skipped on a framed function: {res.notes}"
-        (tmp_path / "s.f77port.s").write_text(res.text)
+        (tmp_path / "s.new.x86.s").write_text(res.text)
 
-        run(GCC, "-c", "s.f77port.s", "-o", "s.o", cwd=tmp_path)
+        run(GCC, "-c", "s.new.x86.s", "-o", "s.o", cwd=tmp_path)
         run(GFORTRAN, "main.f", "s.o", "-o", "run", cwd=tmp_path)
         # 1*2+3*4 = 14 ; 5*6+7*8 = 86 ; total 100
         assert run("./run", cwd=tmp_path).stdout.strip() == "100.00"
@@ -240,7 +240,7 @@ class TestCallerControlWord:
 
         res = normalize.normalize((tmp_path / "n.x86.s").read_text())
         assert res.verify.ok, res.verify.problems
-        (tmp_path / "n.f77port.s").write_text(res.text)
+        (tmp_path / "n.new.x86.s").write_text(res.text)
 
         assert link_and_run(tmp_path)[0] == "1", \
             "denormal was flushed: the guard did not clear FTZ/DAZ"
@@ -388,8 +388,8 @@ class TestNativeGfortranPath:
             "   10 CONTINUE\n"
             "      RETURN\n"
             "      END\n")
-        norm = tmp_path / "sax.f77port.s"
-        obj = tmp_path / "sax.f77port.o"
+        norm = tmp_path / "sax.new.x86.s"
+        obj = tmp_path / "sax.new.x86.o"
         code, out, err = run_cli(
             ["pair", str(tmp_path / "sax.f"),
              str(fixtures_dir / "sample.sparc.s"),

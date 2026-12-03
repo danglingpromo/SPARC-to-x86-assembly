@@ -74,8 +74,8 @@ class TestNaming:
         from f77port import sets
         touch(tmp_path, "t.sparc.s")
         f = sets.discover(tmp_path, "t")
-        assert f.out("s").name == "t.f77port.s"
-        assert f.out("o").name == "t.f77port.o"
+        assert f.out("s").name == "t.new.x86.s"
+        assert f.out("o").name == "t.new.x86.o"
 
 
 class TestAnalyzeSet:
@@ -144,16 +144,16 @@ class TestAnalyzeCli:
         assert code == 0, out + err
         assert "VERDICT: PASS" in out
         assert '"verdict": "PASS"' in out
-        assert (setdir / "t.f77port.s").is_file()
+        assert (setdir / "t.new.x86.s").is_file()
 
     def test_help_documents_the_suffix_convention(self, run_cli):
         code, out, _ = run_cli(["analyze", "--help"])
         assert code == 0
         for token in ("sparc.f", "sparc.s", "x86.F", "x86.f",
-                      "f77port.s", "f77port.o"):
+                      "new.x86.s", "new.x86.o"):
             assert token in out
         # It never writes Fortran sources; do not advertise that.
-        assert "f77port.f" not in out
+        assert "new.x86.f" not in out
 
     def test_dry_run_writes_nothing(self, setdir, run_cli):
         code, out, _ = run_cli(["analyze", str(setdir), "t", SUN, "--dry-run"])

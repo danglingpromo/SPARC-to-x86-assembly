@@ -46,8 +46,8 @@ object goes into a shared library). `-DSYSV` selects source branches — treat a
 ## 1. `analyze DIR NAME` — the main command
 
 ```sh
-f77port analyze ./cases myTest            # compare + write myTest.f77port.s
-f77port analyze ./cases myTest --compile  # ...plus myTest.f77port.o
+f77port analyze ./cases myTest            # compare + write myTest.new.x86.s
+f77port analyze ./cases myTest --compile  # ...plus myTest.new.x86.o
 f77port analyze ./cases myTest --dry-run  # report only, write nothing
 f77port analyze ./cases myTest --json     # machine-readable summary
 ```
@@ -59,9 +59,9 @@ Steps, in order:
 3. compile `NAME.x86.f`/`.F` with the audit flags **iff** `NAME.x86.s` is absent;
 4. compare (ratios, unroll factor, leaks, loop body) → PASS / FAIL;
 5. normalize (FMA split + MXCSR guard) and re-verify;
-6. write `NAME.f77port.s` (+ `.o` with `--compile`).
+6. write `NAME.new.x86.s` (+ `.o` with `--compile`).
 
-**Writes only `.f77port.*`.** Inputs are never modified.
+**Writes only `.new.x86.*`.** Inputs are never modified.
 
 ---
 
@@ -148,7 +148,7 @@ empty.s: EMPTY mix=clean dev=0.000 sp=0 x86=0 unf=1.00 loop=-
 | `unf=` | inferred unroll factor (SPARC ÷ x86) |
 | `loop=` | same deviation computed inside the dominant loop body, or `-` if no loop was found |
 
-`--receipt` also works on `analyze`, where the line gains `out=NAME.f77port.s`
+`--receipt` also works on `analyze`, where the line gains `out=NAME.new.x86.s`
 when an output was written. Send that one line and nothing else is needed to
 start diagnosing.
 
@@ -157,7 +157,7 @@ start diagnosing.
 ## 4. `normalize X86.S`
 
 ```sh
-f77port normalize myTest.x86.s -o myTest.f77port.s
+f77port normalize myTest.x86.s -o myTest.new.x86.s
 f77port normalize myTest.x86.s --shims      # route exp/log/sin -> __f77port_*
 ```
 
@@ -202,12 +202,12 @@ The normalized object exports the same symbol as the compiler output (verified w
 
 ```make
 # replace the object in the archive
-libfoo.a: $(OBJS) myTest.f77port.o
-	ar r libfoo.a $(OBJS) myTest.f77port.o
+libfoo.a: $(OBJS) myTest.new.x86.o
+	ar r libfoo.a $(OBJS) myTest.new.x86.o
 
 # or build the source file from the normalized assembly
-myTest.o: myTest.f77port.s
-	gcc -c -g -fPIC myTest.f77port.s -o myTest.o
+myTest.o: myTest.new.x86.s
+	gcc -c -g -fPIC myTest.new.x86.s -o myTest.o
 ```
 
 Keep the un-normalized `.x86.s` for comparison; it is not part of the build.

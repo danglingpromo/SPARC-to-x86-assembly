@@ -11,14 +11,15 @@ A "set" is a group of files sharing a base name and a fixed suffix pattern::
     <name>.x86.s       x86-64 assembly (generated if absent)
 
 Analysis compares ``<name>.sparc.s`` against the x86 listing, and writes the
-improved version to a single well-known name::
+improved version to one name, which is also the one ``build-lib`` consumes::
 
-    <name>.f77port.s   normalized assembly (always written on success)
-    <name>.f77port.o   assembled object (with --compile)
+    <name>.new.x86.s   normalized assembly (always written on success)
+    <name>.new.x86.o   assembled object (with --compile)
 
-That is the suffix ``build-lib`` consumes, so the artifact the analysis produced
-is the artifact that ships. One name, no copy between them, and no second file
-that can go stale. An input is still never overwritten: no input carries it.
+One name for one artifact. There used to be two -- this one and a copy under a
+second suffix -- which meant two files that could drift apart, with the linker
+reading whichever it happened to find. Inputs are still never overwritten: no
+input carries the suffix.
 
 The SPARC assembly cannot be synthesised here -- there is no SPARC compiler on the
 target -- so a missing ``<name>.sparc.s`` is a hard error that names the command to
@@ -38,7 +39,7 @@ from . import compare, normalize as norm_mod, flags as flags_mod
 SOURCE_EXTS = ("f", "F")
 ASM_EXT = "s"
 SIDES = ("sparc", "x86")
-NEW_TAG = "f77port"
+NEW_TAG = "new.x86"
 
 
 class SetError(RuntimeError):
@@ -77,12 +78,10 @@ class SetFiles:
     # output paths ---------------------------------------------------------
 
     def out(self, ext: str) -> pathlib.Path:
-        """``<name>.f77port.<ext>`` in the set directory.
+        """``<name>.new.x86.<ext>`` in the set directory.
 
-        The same suffix build-lib looks for, so the file the analysis wrote is
-        the file that gets linked. It was ``.new.x86.`` and then copied under
-        this name; two copies of one artifact is two chances for one of them to
-        be stale.
+        Written once, and read straight back by build-lib. Keeping a second
+        copy under another name would mean two files that can disagree.
         """
         return self.directory / f"{self.name}.{NEW_TAG}.{ext}"
 
