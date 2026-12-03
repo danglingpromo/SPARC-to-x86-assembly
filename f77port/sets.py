@@ -309,6 +309,23 @@ def analyze(directory: pathlib.Path | str,
     return res
 
 
+def receipt(res: AnalysisResult) -> str:
+    """One short line summarising the analysis, meant to be retyped by hand.
+
+    The full render() is for a terminal you are sitting at. This is for relaying
+    a result by voice or on another machine, so it is deliberately terse: name,
+    verdict, leak classes, worst deviation with the class that caused it, totals,
+    unroll factor and loop-body deviation.
+    """
+    rep = res.report
+    if rep is None:
+        return f"{res.files.name}: {res.verdict} (no comparison)"
+    line = rep.receipt(res.files.name)
+    if res.ok and res.new_asm is not None:
+        line += f" out={res.new_asm.name}"
+    return line
+
+
 def render(res: AnalysisResult) -> str:
     """Human-readable report for one set."""
     out: list[str] = []

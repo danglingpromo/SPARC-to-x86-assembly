@@ -123,6 +123,35 @@ f77port compare myTest.sparc.s myTest.x86.s --strict --json
 `--strict` exits 2 on any ratio or leak failure (use in CI). `--json` appends a
 machine-readable summary. No compilers required — pure text analysis.
 
+### `--receipt` — one line, for relaying by hand
+
+```sh
+f77port compare myTest.sparc.s myTest.x86.s --receipt
+```
+
+prints a single line under 100 characters, designed to be retyped or read out
+when you are not at the machine that ran it:
+
+```
+myTest: PASS mix=clean dev=0.000 sp=2 x86=2 unf=1.00 loop=0.00
+sample: FAIL mix=fma,x87 dev=0.500(fadd) only=fadd,fmul sp=2 x86=0 unf=1.00 loop=-
+empty.s: EMPTY mix=clean dev=0.000 sp=0 x86=0 unf=1.00 loop=-
+```
+
+| Field | Meaning |
+|---|---|
+| `PASS` / `FAIL` / `EMPTY` | `EMPTY` = no FP operations parsed at all, so nothing was proven |
+| `mix=` | variance ops present on the x86 side. `clean` is what you want; otherwise `fma`, `x87`, `packed`, `transc_inline` |
+| `dev=` | worst whole-file class-share deviation, with the offending class in parentheses when it is above 0.001 |
+| `only=` | FP classes present on one side only — the signal that the two builds do different work |
+| `sp=` / `x86=` | total FP operations counted on each side |
+| `unf=` | inferred unroll factor (SPARC ÷ x86) |
+| `loop=` | same deviation computed inside the dominant loop body, or `-` if no loop was found |
+
+`--receipt` also works on `analyze`, where the line gains `out=NAME.new.x86.s`
+when an output was written. Send that one line and nothing else is needed to
+start diagnosing.
+
 ---
 
 ## 4. `normalize X86.S`

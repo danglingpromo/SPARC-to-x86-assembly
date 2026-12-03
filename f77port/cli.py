@@ -356,8 +356,17 @@ def cmd_compare(args: argparse.Namespace) -> int:
             print(f"{PROG}: file not found: {p}", file=sys.stderr)
             return 2
     rep = compare.build_report(_read(args.sparc), _read(args.x86))
-    print(rep.render())
-    ok = rep.ratios.ok and rep.leaks.clean
+    if args.receipt:
+        # Prefer the set name ("foo") over the literal file name; fall back to
+        # the stem so a plain "foo.s" still reads sensibly.
+        base = pathlib.Path(args.sparc).name
+        name = base.replace(".sparc.s", "")
+        if name == base:
+            name = pathlib.Path(args.sparc).stem
+        print(rep.receipt(name))
+    else:
+        print(rep.render())
+    ok = rep.ratios.ok and rep.leaks.clean and not rep.empty
     if args.json:
         import json
         print(json.dumps(_report_dict(rep), indent=2))
@@ -548,7 +557,10 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return 2
 
-    print(sets_mod.render(res))
+    if args.receipt:
+        print(sets_mod.receipt(res))
+    else:
+        print(sets_mod.render(res))
     if args.json:
         import json
         print(json.dumps(_analysis_dict(res), indent=2))
@@ -678,6 +690,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--strict", action="store_true",
                     help="exit 2 if ratios or leaks fail (for CI/Makefile use)")
     sp.add_argument("--json", action="store_true", help="also print a JSON summary")
+    sp.add_argument("--receipt", action="store_true",
+                    help="print one short line instead of the full report "
+                         "(for retyping by hand from another machine)")
     sp.set_defaults(func=cmd_compare)
 
     # -- normalize --------------------------------------------------------
@@ -742,6 +757,9 @@ outputs:
     sp.add_argument("--dry-run", action="store_true",
                     help="analyze and report only; write no files")
     sp.add_argument("--json", action="store_true", help="also print a JSON summary")
+    sp.add_argument("--receipt", action="store_true",
+                    help="print one short line instead of the full report "
+                         "(for retyping by hand from another machine)")
     sp.set_defaults(func=cmd_analyze)
 
     # -- pair -------------------------------------------------------------
