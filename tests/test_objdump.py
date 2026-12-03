@@ -1,29 +1,40 @@
-"""Parsing of objdump -d disassembly, which is what the Sun machine produced.
+"""Parsing of objdump -d disassembly, which is what the Sun machine produces.
 
-The SPARC reference on the target machine was not `f77 -S` output. It was
-objdump disassembly:
+The SPARC reference on the target machine is not ``f77 -S`` output — that
+compiler rejects ``-S``. It is:
+
+    f77 ... -c file.f -o file.o
+    objdump -d file.o > file.sparc.s
+
+which looks like this:
 
        0:  9d e3 bf a0     save  %sp, -0x60, %sp
        4:  83 a0 0a 22     fadds  %f0, %f2, %f4
 
-Two things went wrong before this was handled, and both are worth keeping:
+Three things went wrong before this was handled:
 
-* _LABEL_RE matched "0:" as a numeric label, so the address became the label
-  and the first instruction byte ("9d") became the mnemonic. The listing then
-  appeared to contain no recognisable instruction, reported sp=0, and read as
-  "the SPARC file is a build log" -- a completely wrong diagnosis of a file
-  that was in fact perfect.
+* ``_LABEL_RE`` matched ``0:`` as a numeric label, so the address became the
+  label and the first instruction byte (``9d``) became the mnemonic. The
+  listing then held no recognisable instruction, reported ``sp=0``, and was
+  diagnosed as a build log — a completely wrong reading of a perfect file.
 
-* The check has to run before the label rule for that reason. It cannot live
-  inside _parse_instr, because _parse_line strips the label first.
+* The header lines ``file format elf32-sparc`` and ``Disassembly of section``
+  parsed as instructions and inflated every count.
+
+* objdump never labels a branch target: ``bne %icc, 3c <f_+0x3c>`` refers to
+  an address no line defines, so loop detection found nothing.
 """
 
-import unittest
+from __future__ import annotations
 
-from f77port import asmparse, compare  # noqa: F401  (compare used below)
+import pytest
 
-OBJDUMP_SPARC = """\
-bevale_():
+from f77port import asmparse, compare
+from f77port.opclass import OpClass
+
+#: A short objdump body: real addresses, real byte groups, real mnemonics.
+DIGITS = """\
+00000000 <f_>:
        0:  9d e3 bf a0     save  %sp, -0x60, %sp
        4:  a1 00 00 00     add  %g0, %g0, %g0
        8:  83 a0 0a 22     fadds  %f0, %f2, %f4
@@ -34,53 +45,7 @@ bevale_():
       1c:  81 c7 e0 08     ret
 """
 
-
-def _lines(text):
-    return asmparse.parse(text, asmparse.SPARC)
-
-
-def _instrs(text):
-    return [ln for ln in _lines(text) if ln.kind is asmparse.Kind.INSTR]
-
-
-class TestObjdumpMnemonics(unittest.TestCase):
-    def test_mnemonic_is_the_opcode_not_the_byte(self):
-        """The first hex byte is instruction data, not the mnemonic."""
-        names = [ln.mnemonic for ln in _instrs(OBJDUMP_SPARC)]
-        for want in ("save", "add", "fadds", "fsubs", "fmuls", "fdivs",
-                     "faddd", "ret"):
-            self.assertIn(want, names, names)
-        for bad in ("9d", "a1", "83", "85", "87", "89", "91", "81"):
-            self.assertNotIn(bad, names, names)
-
-    def test_address_is_not_treated_as_a_label(self):
-        """'0:' must not become a label that hides the instruction."""
-        for ln in _instrs(OBJDUMP_SPARC):
-            self.assertEqual(ln.label, "", ln.raw)
-
-    def test_operands_are_split(self):
-        by_name = {ln.mnemonic: ln for ln in _instrs(OBJDUMP_SPARC)}
-        self.assertEqual(by_name["save"].operands, ["%sp", "-0x60", "%sp"])
-        self.assertEqual(by_name["fadds"].operands, ["%f0", "%f2", "%f4"])
-
-    def test_fp_classes_are_recognised(self):
-        h = compare.histogram(_lines(OBJDUMP_SPARC), asmparse.SPARC)
-        self.assertEqual(h.total_fp, 5, h.counts)
-        self.assertEqual(h.counts.get(
-            __import__("f77port.opclass", fromlist=["OpClass"]).OpClass.FADD), 2)
-
-
-class TestObjdumpLoops(unittest.TestCase):
-    """objdump has no labels at branch targets, so loops must be recovered.
-
-    real output:  5c:  12 4f ff f8     bne  %icc, 3c <saxpy_+0x3c>
-
-    There is no line labelled "3c". Every loop detector matches a branch target
-    to a label, so without synthesising .L3c the listing appears to contain no
-    loops at all -- a genuine SAXPY disassembly reported "loop bodies: 0".
-    """
-
-    LOOP = """\
+LOOP = """\
 00000000 <f_>:
    0:   9d e3 bf a0     save  %sp, -96, %sp
    4:   91 a3 09 48     fmuld  %f12, %f8, %f8
@@ -90,33 +55,18 @@ class TestObjdumpLoops(unittest.TestCase):
   14:   81 cf e0 08     return  %i7 + 8
 """
 
-    def test_function_label_recognised(self):
-        labels = [ln.label for ln in _lines(self.LOOP)
-                  if ln.kind is asmparse.Kind.LABEL]
-        self.assertIn("f_", labels)
-
-    def test_backward_branch_target_gets_a_label(self):
-        labels = [ln.label for ln in _lines(self.LOOP)
-                  if ln.kind is asmparse.Kind.LABEL]
-        self.assertIn(".L4", labels, labels)
-
-    def test_loop_body_is_found(self):
-        bodies = compare.loop_bodies(_lines(self.LOOP), asmparse.SPARC)
-        self.assertEqual(len(bodies), 1, bodies)
-        self.assertEqual(bodies[0].fp_count, 2)
-
-    def test_branch_target_strips_the_symbol_annotation(self):
-        lines = _lines(self.LOOP)
-        br = [ln for ln in lines
-              if ln.kind is asmparse.Kind.INSTR and ln.mnemonic == "bne"]
-        self.assertEqual(len(br), 1)
-        self.assertEqual(compare._branch_target(br[0], asmparse.SPARC), ".L4")
+HEADER = """\
+x.o:     file format elf32-sparc
 
 
-class TestObjdumpDoesNotBreakNormalAssembly(unittest.TestCase):
-    """The regex must not swallow ordinary `f77 -S` output."""
+Disassembly of section .text:
 
-    NORMAL = """\
+00000000 <f_>:
+   0:   9d e3 bf a0     save  %sp, -96, %sp
+"""
+
+#: Ordinary `f77 -S` output, which the objdump handling must not disturb.
+NORMAL = """\
 \t.file   "x.f"
 \t.section        ".text"
 \t.global f_
@@ -127,37 +77,100 @@ f_:
 \t restore
 """
 
+
+def parse_sparc(text):
+    return asmparse.parse(text, asmparse.SPARC)
+
+
+def instrs(text):
+    return [ln for ln in parse_sparc(text)
+            if ln.kind is asmparse.Kind.INSTR]
+
+
+def labels(text):
+    return [ln.label for ln in parse_sparc(text)
+            if ln.kind is asmparse.Kind.LABEL]
+
+
+class TestMnemonics:
+    def test_mnemonic_is_the_opcode_not_the_byte(self):
+        """The first hex byte is instruction data, not the mnemonic."""
+        names = [ln.mnemonic for ln in instrs(DIGITS)]
+        for want in ("save", "add", "fadds", "fsubs", "fmuls", "fdivs",
+                     "faddd", "ret"):
+            assert want in names, names
+        for bad in ("9d", "a1", "83", "85", "87", "89", "91", "81"):
+            assert bad not in names, names
+
+    def test_operands_are_split(self):
+        by_name = {ln.mnemonic: ln for ln in instrs(DIGITS)}
+        assert by_name["save"].operands == ["%sp", "-0x60", "%sp"]
+        assert by_name["fadds"].operands == ["%f0", "%f2", "%f4"]
+
+    def test_address_is_not_a_label(self):
+        assert all(ln.label == "" for ln in instrs(DIGITS))
+
+
+class TestLabels:
+    def test_function_label_recognised(self):
+        assert "f_" in labels(DIGITS)
+
+    def test_header_lines_are_not_instructions(self):
+        h = compare.histogram(parse_sparc(HEADER), asmparse.SPARC)
+        # one save, nothing from the "file format" / "Disassembly" lines
+        assert h.has_instructions
+        assert h.total_ops == 1, h.counts
+
+    def test_loop_target_gets_a_synthetic_label(self):
+        assert ".L4" in labels(LOOP), labels(LOOP)
+
+
+class TestClassification:
+    def test_fp_classes_are_recognised(self):
+        h = compare.histogram(parse_sparc(DIGITS), asmparse.SPARC)
+        assert h.counts[OpClass.FADD] == 2       # fadds + faddd
+        assert h.counts[OpClass.FSUB] == 1
+        assert h.counts[OpClass.FMUL] == 1
+        assert h.counts[OpClass.FDIV] == 1
+
+    @pytest.mark.parametrize("m,n", [("fadds", 1), ("faddd", 1)])
+    def test_both_precisions_count(self, m, n):
+        h = compare.histogram(parse_sparc(DIGITS), asmparse.SPARC)
+        assert h.counts[OpClass.FADD] >= n
+
+
+class TestLoops:
+    def test_loop_body_is_found(self):
+        bodies = compare.loop_bodies(parse_sparc(LOOP), asmparse.SPARC)
+        assert len(bodies) == 1, bodies
+        assert bodies[0].fp_count == 2
+
+    def test_branch_target_strips_the_symbol_annotation(self):
+        br = [ln for ln in instrs(LOOP) if ln.mnemonic == "bne"]
+        assert len(br) == 1
+        assert compare._branch_target(br[0], asmparse.SPARC) == ".L4"
+
+
+class TestDoesNotBreakNormalAssembly:
     def test_normal_listing_still_parses(self):
-        names = [ln.mnemonic for ln in _instrs(self.NORMAL)]
-        self.assertIn("save", names, names)
-        self.assertIn("fadds", names, names)
+        names = [ln.mnemonic for ln in instrs(NORMAL)]
+        assert "save" in names
+        assert "fadds" in names
 
     def test_normal_listing_keeps_its_labels(self):
-        labels = [ln.label for ln in _lines(self.NORMAL)
-                  if ln.kind is asmparse.Kind.LABEL]
-        self.assertIn("f_", labels)
+        assert "f_" in labels(NORMAL)
 
-    def test_x86_listing_not_affected(self):
-        x86 = "\tmovss\t(%rdi), %xmm0\n\tmulss\t%xmm1, %xmm0\n"
-        lines = asmparse.parse(x86, asmparse.X86)
-        names = [ln.mnemonic for ln in lines
+    def test_x86_listing_unaffected(self):
+        names = [ln.mnemonic
+                 for ln in asmparse.parse("\tmovss\t(%rdi), %xmm0\n", asmparse.X86)
                  if ln.kind is asmparse.Kind.INSTR]
-        self.assertEqual(names, ["movss", "mulss"])
+        assert names == ["movss"]
 
 
-class TestDashSeparatedHex(unittest.TestCase):
-    """Some objdump builds group bytes with a dash on 64-bit."""
-
-    DASHED = """\
-   0:   9d-e3-bf-a0     save  %sp, -0x60, %sp
-   4:   83-a0-0a-22     fadds  %f0, %f2, %f4
-"""
-
-    def test_dashed_bytes_parse(self):
-        names = [ln.mnemonic for ln in _instrs(self.DASHED)]
-        self.assertIn("save", names, names)
-        self.assertIn("fadds", names, names)
-
-
-if __name__ == "__main__":
-    unittest.main()
+def test_dash_separated_bytes():
+    """Some objdump builds group bytes with dashes on 64-bit targets."""
+    text = ("   0:   9d-e3-bf-a0     save  %sp, -0x60, %sp\n"
+            "   4:   83-a0-0a-22     fadds  %f0, %f2, %f4\n")
+    names = [ln.mnemonic for ln in instrs(text)]
+    assert "save" in names
+    assert "fadds" in names

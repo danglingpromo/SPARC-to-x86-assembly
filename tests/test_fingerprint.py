@@ -1,265 +1,232 @@
-"""Tests for the hand-typeable fingerprint code.
+"""The hand-typeable fingerprint code.
 
 The code exists so a result can be carried off an air-gapped machine by typing
-it. That makes two properties load-bearing and worth testing directly:
+it, which makes two properties load-bearing:
 
 * a valid code round-trips to the same diagnosis, and
 * a mistyped code is rejected rather than silently decoding to something else.
 
-The second is the one that matters. A code that decodes to a *different* report
-without complaint is worse than no code at all: the reader acts on a diagnosis
-that was never measured.
+The second matters more. A code that decodes to a *different* report without
+complaint is worse than no code at all: the reader acts on a diagnosis that was
+never measured.
 """
 
-import unittest
+from __future__ import annotations
 
-from f77port import compare, fingerprint as fp
+from types import SimpleNamespace
 
+import pytest
 
-class _Ratios:
-    def __init__(self, sparc, x86, ok=True, worst=0.0, deviations=None,
-                 only_in_sparc=(), only_in_x86=()):
-        self.sparc = dict(sparc)
-        self.x86 = dict(x86)
-        self.ok = ok
-        self.worst_deviation = worst
-        self.deviations = dict(deviations or {})
-        self.only_in_sparc = list(only_in_sparc)
-        self.only_in_x86 = list(only_in_x86)
-        self.unroll_factor = 1.0
-        self.sparc_total = sum(sparc.values())
-        self.x86_total = sum(x86.values())
+from f77port import compare
+from f77port import fingerprint as fp
 
 
-class _Leaks:
-    def __init__(self, leaks=None):
-        self.leaks = dict(leaks or {})
+# --------------------------------------------------------------------------
+# Report stand-ins
+#
+# These were four hand-written classes with __init__ bodies. SimpleNamespace
+# carries the same attribute surface with none of the boilerplate, and the one
+# constructor below documents the whole shape in one place.
+# --------------------------------------------------------------------------
 
-    @property
-    def clean(self):
-        return not self.leaks
-
-
-class _Loop:
-    def __init__(self, ok=True, worst=0.0):
-        self.ok = ok
-        self.worst_deviation = worst
-
-
-class _Rep:
-    def __init__(self, ratios, leaks=None, empty=False, empty_side="",
-                 build_log="", swapped="", wrong_lang="", binary="", no_fp=False,
-                 loop_ratios=None, loop_trusted=False):
-        self.ratios = ratios
-        self.leaks = _Leaks(leaks)
-        self.empty = empty
-        self.empty_side = empty_side
-        self.build_log = build_log
-        self.swapped = swapped
-        self.wrong_lang = wrong_lang
-        self.binary = binary
-        self.no_fp = no_fp
-        self.loop_ratios = loop_ratios
-        self.loop_trusted = loop_trusted
-
-
-def _pass_rep():
-    return _Rep(
-        _Ratios({"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 16},
-                {"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 10},
-                worst=0.077, deviations={"fcom": 0.077, "fadd": 0.028}),
-        loop_ratios=_Loop(True, 0.167), loop_trusted=True)
+def make_report(sparc=None, x86=None, *, ok=True, worst=0.0, deviations=None,
+                only_in_sparc=(), only_in_x86=(), leaks=None, empty=False,
+                empty_side="", build_log="", swapped="", wrong_lang="",
+                binary="", no_fp=False, loop=None, loop_trusted=False,
+                first_token="-"):
+    sparc = sparc or {}
+    x86 = x86 or {}
+    ratios = SimpleNamespace(
+        sparc=dict(sparc), x86=dict(x86), ok=ok, worst_deviation=worst,
+        deviations=dict(deviations or {}),
+        only_in_sparc=list(only_in_sparc), only_in_x86=list(only_in_x86),
+        sparc_total=sum(sparc.values()), x86_total=sum(x86.values()),
+    )
+    return SimpleNamespace(
+        ratios=ratios,
+        leaks=SimpleNamespace(leaks=dict(leaks or {}),
+                              clean=not leaks),
+        empty=empty, empty_side=empty_side, build_log=build_log,
+        swapped=swapped, wrong_lang=wrong_lang, binary=binary, no_fp=no_fp,
+        loop_ratios=loop, loop_trusted=loop_trusted, first_token=first_token,
+    )
 
 
-class TestRoundTrip(unittest.TestCase):
-    def test_pass_round_trips(self):
-        rep = _pass_rep()
-        code = fp.encode(rep)
-        d = fp.decode(code)
-        self.assertEqual(d["verdict"], "PASS")
-        self.assertEqual(d["sparc_total"], 61)
-        self.assertEqual(d["x86_total"], 55)
-        self.assertAlmostEqual(d["worst_deviation"], 0.077, places=2)
-        self.assertEqual(d["worst_class"], "FCOM")
-        self.assertAlmostEqual(d["loop_deviation"], 0.167, places=2)
+@pytest.fixture
+def passing():
+    """A PASS report with all four counted classes present on both sides."""
+    return make_report(
+        {"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 16},
+        {"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 10},
+        worst=0.077, deviations={"fcom": 0.077, "fadd": 0.028},
+        loop=SimpleNamespace(ok=True, worst_deviation=0.167),
+        loop_trusted=True)
+
+
+def roundtrip(rep):
+    return fp.decode(fp.encode(rep))
+
+
+# --------------------------------------------------------------------------
+# Round-trip
+# --------------------------------------------------------------------------
+
+class TestRoundTrip:
+    def test_pass_round_trips(self, passing):
+        d = roundtrip(passing)
+        assert d["verdict"] == "PASS"
+        assert (d["sparc_total"], d["x86_total"]) == (61, 55)
+        assert d["worst_deviation"] == pytest.approx(0.077, abs=0.002)
+        assert d["worst_class"] == "FCOM"
+        assert d["loop_deviation"] == pytest.approx(0.167, abs=0.002)
 
     def test_empty_round_trips(self):
-        rep = _Rep(_Ratios({}, {"FADD": 18}), empty=True, empty_side="sparc",
-                   build_log="sparc")
-        d = fp.decode(fp.encode(rep))
-        self.assertEqual(d["verdict"], "EMPTY")
-        self.assertEqual(d["empty_side"], "sparc")
-        self.assertEqual(d["build_log"], "sparc")
-        self.assertEqual(d["sparc_total"], 0)
+        d = roundtrip(make_report(x86={"FADD": 18}, empty=True,
+                                  empty_side="sparc", build_log="sparc"))
+        assert (d["verdict"], d["empty_side"], d["build_log"]) == \
+            ("EMPTY", "sparc", "sparc")
+        assert d["sparc_total"] == 0
 
-    def test_swapped_round_trips(self):
-        rep = _Rep(_Ratios({}, {"FADD": 3}), swapped="sparc-is-x86")
-        d = fp.decode(fp.encode(rep))
-        self.assertEqual(d["swapped"], "sparc-is-x86")
-
-    def test_wrong_lang_and_binary_round_trip(self):
-        rep = _Rep(_Ratios({}, {}), wrong_lang="x86", binary="sparc")
-        d = fp.decode(fp.encode(rep))
-        self.assertEqual(d["wrong_lang"], "x86")
-        self.assertEqual(d["binary"], "sparc")
+    @pytest.mark.parametrize("field,value", [
+        ("swapped", "sparc-is-x86"),
+        ("wrong_lang", "x86"),
+        ("binary", "sparc"),
+    ])
+    def test_diagnostic_fields_round_trip(self, field, value):
+        assert roundtrip(make_report(**{field: value}))[field] == value
 
     def test_only_in_classes_round_trip(self):
-        rep = _Rep(_Ratios({"FADD": 1}, {"FADD": 1},
-                           only_in_sparc=["FABS", "FSQRT"],
-                           only_in_x86=["FMA"]))
-        d = fp.decode(fp.encode(rep))
-        self.assertEqual(d["only_in_sparc"], ["FABS", "FSQRT"])
-        self.assertEqual(d["only_in_x86"], ["FMA"])
+        d = roundtrip(make_report({"FADD": 1}, {"FADD": 1},
+                                  only_in_sparc=["FABS", "FSQRT"],
+                                  only_in_x86=["FMA"]))
+        assert d["only_in_sparc"] == ["FABS", "FSQRT"]
+        assert d["only_in_x86"] == ["FMA"]
 
     def test_present_sparc_round_trips(self):
         """The code must say what the SPARC build actually contains.
 
         An earlier layout dropped this, claiming it was derivable from
-        only_in_sparc. It is not: only_in_sparc is sa_keys - sb_keys, and the
-        full sa_keys cannot be rebuilt from that plus two totals.
+        only_in_sparc. It is not: only_in_sparc is ``sa_keys - sb_keys``, and
+        the full ``sa_keys`` cannot be rebuilt from that plus two totals.
         """
-        rep = _Rep(_Ratios({"FADD": 18, "FMUL": 14, "FCOM": 16},
-                           {"FADD": 18}))
-        d = fp.decode(fp.encode(rep))
-        self.assertEqual(d["present_sparc"], ["FADD", "FCOM", "FMUL"])
+        d = roundtrip(make_report({"FADD": 18, "FMUL": 14, "FCOM": 16},
+                                  {"FADD": 18}))
+        assert d["present_sparc"] == ["FADD", "FCOM", "FMUL"]
 
     def test_present_sparc_accepts_lowercase_keys(self):
         """RatioComparison.sparc is keyed by the lowercase enum value."""
-        rep = _Rep(_Ratios({"fadd": 3, "fcom": 2}, {"fadd": 3}))
-        d = fp.decode(fp.encode(rep))
-        self.assertEqual(d["present_sparc"], ["FADD", "FCOM"])
+        d = roundtrip(make_report({"fadd": 3, "fcom": 2}, {"fadd": 3}))
+        assert d["present_sparc"] == ["FADD", "FCOM"]
 
     def test_unroll_is_derived_not_stored(self):
         """unroll_factor is sparc_total/x86_total, so it needs no bits."""
-        rep = _Rep(_Ratios({"FADD": 10}, {"FADD": 5}))
-        d = fp.decode(fp.encode(rep))
-        self.assertAlmostEqual(d["unroll_factor"], 2.0, places=2)
+        d = roundtrip(make_report({"FADD": 10}, {"FADD": 5}))
+        assert d["unroll_factor"] == pytest.approx(2.0)
 
-    def test_no_worst_class_is_empty_string(self):
-        rep = _Rep(_Ratios({"FADD": 1}, {"FADD": 1}))
-        d = fp.decode(fp.encode(rep))
-        self.assertEqual(d["worst_class"], "")
-
-    def test_no_loop_is_none(self):
-        rep = _Rep(_Ratios({"FADD": 1}, {"FADD": 1}))
-        d = fp.decode(fp.encode(rep))
-        self.assertIsNone(d["loop_ratio_ok"])
+    def test_absent_values_are_empty(self):
+        d = roundtrip(make_report({"FADD": 1}, {"FADD": 1}))
+        assert d["worst_class"] == ""
+        assert d["loop_ratio_ok"] is None
 
 
-class TestLength(unittest.TestCase):
-    def test_code_is_short_enough_to_type(self):
-        code = fp.encode(_pass_rep())
-        self.assertLessEqual(len(code), 48, code)
+# --------------------------------------------------------------------------
+# Layout
+# --------------------------------------------------------------------------
 
-    def test_code_shape(self):
-        code = fp.encode(_pass_rep())
-        # 37 payload chars in 10 quads -> 9 dashes; last quad is 1 char.
-        self.assertEqual(code.count("-"), 9, code)
+class TestLayout:
+    def test_code_is_short_enough_to_type(self, passing):
+        assert len(fp.encode(passing)) <= 48
+
+    def test_code_shape(self, passing):
+        code = fp.encode(passing)
         groups = code.split("-")
-        for group in groups[:-1]:
-            self.assertEqual(len(group), 4, code)
-        self.assertEqual(len(groups[-1]), 1, code)
+        # 37 payload chars in 10 quads: nine of four, then one.
+        assert len(groups) == 10, code
+        assert [len(g) for g in groups] == [4] * 9 + [1], code
 
-    def test_payload_matches_declared_bits(self):
-        self.assertEqual(fp._NBYTES, 23)
-        self.assertEqual(fp._NCHARS, 37)
-        self.assertEqual(fp._NBYTES * 8 + fp._PAD, fp._NCHARS * 5)
+    def test_payload_bits_add_up(self):
+        assert fp._NBYTES * 8 + fp._PAD == fp._NCHARS * 5
+        assert fp._NBYTES == 23
+        assert fp._NCHARS == 37
 
+
+class TestCounts:
     def test_per_class_counts_round_trip(self):
-        """The four counted classes survive exactly.
-
-        This is what turns 'fadd share differs by 0.294' into 'sparc fadd=0,
-        x86 fadd=18' -- a fact checkable against the listing rather than a
-        share that has to be trusted.
-        """
-        rep = _Rep(_Ratios({"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 16},
-                           {"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 10}))
-        d = fp.decode(fp.encode(rep))
-        self.assertEqual(d["sparc_counts"],
-                         {"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 16})
-        self.assertEqual(d["x86_counts"],
-                         {"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 10})
+        """Turns 'fadd share differs by 0.294' into 'fadd 0/18' — checkable."""
+        rep = make_report({"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 16},
+                          {"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 10})
+        d = roundtrip(rep)
+        assert d["sparc_counts"] == \
+            {"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 16}
+        assert d["x86_counts"] == \
+            {"FADD": 18, "FMUL": 14, "FSUB": 13, "FCOM": 10}
 
     def test_counts_cap_at_255(self):
-        rep = _Rep(_Ratios({"FADD": 400}, {"FADD": 400}))
-        d = fp.decode(fp.encode(rep))
-        self.assertEqual(d["sparc_counts"]["FADD"], 255)
+        d = roundtrip(make_report({"FADD": 400}, {"FADD": 400}))
+        assert d["sparc_counts"]["FADD"] == 255
 
     def test_absent_class_counts_as_zero(self):
-        rep = _Rep(_Ratios({"FADD": 2}, {"FADD": 2}))
-        d = fp.decode(fp.encode(rep))
-        self.assertEqual(d["sparc_counts"]["FCOM"], 0)
-        self.assertEqual(d["x86_counts"]["FCOM"], 0)
+        d = roundtrip(make_report({"FADD": 2}, {"FADD": 2}))
+        assert d["sparc_counts"]["FCOM"] == 0
+        assert d["x86_counts"]["FCOM"] == 0
 
 
-class TestTypingTolerance(unittest.TestCase):
-    def test_lowercase_accepted(self):
-        code = fp.encode(_pass_rep())
-        self.assertEqual(fp.decode(code.lower()), fp.decode(code))
+# --------------------------------------------------------------------------
+# Typing tolerance
+# --------------------------------------------------------------------------
 
-    def test_dashes_optional(self):
-        code = fp.encode(_pass_rep())
-        self.assertEqual(fp.decode(code.replace("-", "")), fp.decode(code))
+class TestTypingTolerance:
+    @pytest.mark.parametrize("mangle", [
+        str.lower,
+        lambda c: c.replace("-", ""),
+        lambda c: c.replace("-", " "),
+    ], ids=["lowercase", "no-dashes", "spaces"])
+    def test_forgiving_input(self, passing, mangle):
+        code = fp.encode(passing)
+        assert fp.decode(mangle(code)) == fp.decode(code)
 
-    def test_spaces_accepted(self):
-        code = fp.encode(_pass_rep())
-        self.assertEqual(fp.decode(code.replace("-", " ")), fp.decode(code))
+    @pytest.mark.parametrize("wrong,right", [("O", "0"), ("I", "1"),
+                                             ("L", "1"), ("U", "V")])
+    def test_confusables_folded(self, wrong, right):
+        """I/L/O/U cannot appear in a valid code, so they fold on input.
 
-    def test_confusables_folded(self):
-        """I/L/O/U cannot appear in a valid code, so they fold to 1/1/0/V."""
-        code = fp.encode(_pass_rep())
-        # Substitute a confusable for a character it is confused with.
-        for wrong, right in (("O", "0"), ("I", "1"), ("L", "1"), ("U", "V")):
-            if right in code:
-                mangled = code.replace(right, wrong, 1)
-                self.assertEqual(fp.decode(mangled), fp.decode(code),
-                                 f"{wrong} did not fold to {right}")
+        The payload is searched across several reports rather than one, because
+        a single code need not contain every foldable character -- the 'V' case
+        was silently untested when only one fixture was used.
+        """
+        candidates = [
+            fp.encode(make_report({"FADD": n}, {"FADD": n}))
+            for n in range(1, 40)
+        ]
+        code = next((c for c in candidates if right in c), None)
+        assert code is not None, f"no sample code contains {right}"
+        assert fp.decode(code.replace(right, wrong, 1)) == fp.decode(code)
 
 
-class TestTypoRejection(unittest.TestCase):
-    """A mistyped code must be rejected, never silently decoded."""
+# --------------------------------------------------------------------------
+# Typo rejection — the property the encoding exists for
+# --------------------------------------------------------------------------
 
-    def test_wrong_length_rejected(self):
-        code = fp.encode(_pass_rep())
-        with self.assertRaises(ValueError):
-            fp.decode(code[:-1])
-        with self.assertRaises(ValueError):
-            fp.decode(code + "0")
+class TestTypos:
+    def test_wrong_length_rejected(self, passing):
+        code = fp.encode(passing)
+        for bad in (code[:-1], code + "0"):
+            with pytest.raises(ValueError):
+                fp.decode(bad)
 
-    def test_invalid_character_rejected(self):
-        code = fp.encode(_pass_rep())
-        # '!' is not in the alphabet and does not fold.
-        with self.assertRaises(ValueError):
+    def test_invalid_character_rejected(self, passing):
+        code = fp.encode(passing)
+        with pytest.raises(ValueError):
             fp.decode("!" + code[1:])
 
-    def test_last_character_typo_rejected(self):
-        """The padding bits must catch a typo in the final character.
+    def test_single_character_typo_never_changes_the_report(self, passing):
+        """Exhaustive: every substitution either raises or decodes identically.
 
-        14 bytes is 112 bits; 23 characters is 115 bits, so the last character
-        carries two real bits and three padding bits. Without the padding check
-        87.5% of wrong values in that position decode to the same payload, and
-        the checksum cannot see them because it is computed over the bytes.
+        A silent change is the failure mode this whole encoding exists to
+        avoid, so the assertion is on the *decoded report*, not merely on
+        whether an exception was raised.
         """
-        code = fp.encode(_pass_rep())
-        last = code[-1]
-        for cand in fp._ALPHABET:
-            if cand == last:
-                continue
-            mangled = code[:-1] + cand
-            try:
-                d = fp.decode(mangled)
-            except ValueError:
-                continue
-            # If it decoded, it must be the same report -- never a different one.
-            self.assertEqual(d, fp.decode(code),
-                             f"typo {last}->{cand} decoded to a different "
-                             f"report")
-
-    def test_single_character_typo_never_changes_the_report(self):
-        """Exhaustive: every single-character substitution either raises or
-        decodes to the identical report. A silent change is the failure mode
-        this whole encoding exists to avoid."""
-        code = fp.encode(_pass_rep())
+        code = fp.encode(passing)
         good = fp.decode(code)
         flat = code.replace("-", "")
         for i in range(len(flat)):
@@ -271,112 +238,97 @@ class TestTypoRejection(unittest.TestCase):
                     d = fp.decode(mangled)
                 except ValueError:
                     continue
-                self.assertEqual(d, good,
-                                 f"typo at position {i} ({flat[i]}->{cand}) "
-                                 f"decoded to a different report")
+                assert d == good, (
+                    f"typo at position {i} ({flat[i]}->{cand}) decoded to a "
+                    f"different report")
 
-    def test_checksum_catches_a_middle_typo(self):
-        """A typo in the payload must be caught by the checksum."""
-        code = fp.encode(_pass_rep())
+    def test_checksum_catches_typos(self, passing):
+        code = fp.encode(passing)
         flat = code.replace("-", "")
         caught = 0
         for i in range(len(flat) - 1):
             for cand in fp._ALPHABET:
                 if cand == flat[i]:
                     continue
-                mangled = flat[:i] + cand + flat[i + 1:]
                 try:
-                    fp.decode(mangled)
+                    fp.decode(flat[:i] + cand + flat[i + 1:])
                 except ValueError:
                     caught += 1
-        self.assertGreater(caught, 0, "no typo was ever caught")
+        assert caught > 0
 
 
-class TestRealReports(unittest.TestCase):
-    """Round-trip against reports built from the real fixture listings."""
+# --------------------------------------------------------------------------
+# Real reports
+# --------------------------------------------------------------------------
 
-    def test_fixture_pass_report_round_trips(self):
-        import pathlib
-        fix = pathlib.Path(__file__).parent / "fixtures"
-        sparc = (fix / "sample.sparc.s").read_text()
-        x86 = (fix / "sample.x86.s").read_text()
-        rep = compare.build_report(sparc, x86)
-        code = fp.encode(rep)
-        d = fp.decode(code)
-        self.assertEqual(d["verdict"], "PASS")
-        self.assertEqual(d["sparc_total"], rep.ratios.sparc_total)
-        self.assertEqual(d["x86_total"], rep.ratios.x86_total)
+class TestRealReports:
+    def test_fixture_pass_report_round_trips(self, fixtures_dir):
+        rep = compare.build_report(
+            (fixtures_dir / "sample.sparc.s").read_text(),
+            (fixtures_dir / "sample.x86.s").read_text())
+        d = roundtrip(rep)
+        assert d["verdict"] == "PASS"
+        assert d["sparc_total"] == rep.ratios.sparc_total
+        assert d["x86_total"] == rep.ratios.x86_total
 
-    def test_fixture_leaky_report_round_trips(self):
-        import pathlib
-        fix = pathlib.Path(__file__).parent / "fixtures"
-        sparc = (fix / "sample.sparc.s").read_text()
-        x86 = (fix / "leaky.x86.s").read_text()
-        rep = compare.build_report(sparc, x86)
-        code = fp.encode(rep)
-        d = fp.decode(code)
-        self.assertEqual(d["verdict"], "FAIL")
-        self.assertFalse(d["leaks_clean"])
+    def test_fixture_leaky_report_round_trips(self, fixtures_dir):
+        rep = compare.build_report(
+            (fixtures_dir / "sample.sparc.s").read_text(),
+            (fixtures_dir / "leaky.x86.s").read_text())
+        d = roundtrip(rep)
+        assert d["verdict"] == "FAIL"
+        assert not d["leaks_clean"]
 
 
-class TestFirstToken(unittest.TestCase):
-    """The code must say what the unparseable file actually starts with.
+# --------------------------------------------------------------------------
+# First token
+# --------------------------------------------------------------------------
 
-    A build log and a Fortran source both produce a FAIL with sp=0, and the
-    flag bits alone cannot separate them. The first token does: 'compiling'
-    means the wrapper captured its own command line, 'subroutine' means the
-    wrong file was supplied, '.file' means the listing is real and the failure
-    is elsewhere.
+class TestFirstToken:
+    """A build log and a Fortran source both give FAIL with sp=0.
+
+    The flag bits cannot separate them; the first token can. 'compiling' means
+    the wrapper captured its own command line, 'subroutine' means the wrong
+    file was supplied, '.file' means the listing is real and the failure is
+    elsewhere.
     """
 
-    def _with_token(self, tok):
-        rep = _Rep(_Ratios({}, {"FADD": 1}), empty=True, empty_side="sparc")
-        rep.first_token = tok
-        return fp.decode(fp.encode(rep))
-
-    def test_build_command_recognised(self):
-        self.assertEqual(self._with_token("compiling")["first_token"],
-                         "build-cmd")
-        self.assertEqual(self._with_token("f77")["first_token"], "build-cmd")
-        self.assertEqual(self._with_token("sparc_compiler_rc=0")["first_token"],
-                         "build-cmd")
-
-    def test_fortran_source_recognised(self):
-        self.assertEqual(self._with_token("subroutine")["first_token"],
-                         "fortran")
-        self.assertEqual(self._with_token("PROGRAM")["first_token"], "fortran")
-
-    def test_assembly_recognised(self):
-        self.assertEqual(self._with_token(".file")["first_token"], "asm")
-        self.assertEqual(self._with_token(".section")["first_token"], "asm")
-
-    def test_binary_recognised(self):
-        self.assertEqual(self._with_token("\x7fELF")["first_token"], "binary")
-
-    def test_unknown_token_is_empty_not_wrong(self):
-        self.assertEqual(self._with_token("zebra")["first_token"], "")
+    @pytest.mark.parametrize("token,bucket", [
+        ("compiling", "build-cmd"),
+        ("f77", "build-cmd"),
+        ("sparc_compiler_rc=0", "build-cmd"),
+        ("subroutine", "fortran"),
+        ("PROGRAM", "fortran"),
+        (".file", "asm"),
+        (".section", "asm"),
+        ("\x7fELF", "binary"),
+        ("zebra", ""),
+    ])
+    def test_token_buckets(self, token, bucket):
+        rep = make_report(x86={"FADD": 1}, empty=True, empty_side="sparc",
+                          first_token=token)
+        assert roundtrip(rep)["first_token"] == bucket
 
     def test_describe_reports_the_token(self):
-        rep = _Rep(_Ratios({}, {"FADD": 1}), empty=True, empty_side="sparc",
-                   build_log="sparc")
-        rep.first_token = "compiling"
-        self.assertIn("first=build-cmd", fp.describe(fp.encode(rep)))
+        rep = make_report(x86={"FADD": 1}, empty=True, empty_side="sparc",
+                          build_log="sparc", first_token="compiling")
+        assert "first=build-cmd" in fp.describe(fp.encode(rep))
 
 
-class TestDescribe(unittest.TestCase):
-    def test_describe_names_the_worst_class(self):
-        text = fp.describe(fp.encode(_pass_rep()))
-        self.assertIn("verdict=PASS", text)
+# --------------------------------------------------------------------------
+# describe() wording
+# --------------------------------------------------------------------------
+
+class TestDescribe:
+    def test_names_the_worst_class(self, passing):
+        text = fp.describe(fp.encode(passing))
+        assert "verdict=PASS" in text
         # 0.077 quantises to 20/255 = 0.0784, so the code says 0.078.
-        self.assertIn("dev=0.078(fcom)", text)
+        assert "dev=0.078(fcom)" in text
 
-    def test_describe_names_the_empty_side(self):
-        rep = _Rep(_Ratios({}, {"FADD": 1}), empty=True, empty_side="sparc",
-                   build_log="sparc")
+    def test_names_the_empty_side(self):
+        rep = make_report(x86={"FADD": 1}, empty=True, empty_side="sparc",
+                          build_log="sparc")
         text = fp.describe(fp.encode(rep))
-        self.assertIn("empty=sparc", text)
-        self.assertIn("build-log=sparc", text)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        assert "empty=sparc" in text
+        assert "build-log=sparc" in text

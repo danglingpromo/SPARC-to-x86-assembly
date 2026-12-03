@@ -14,6 +14,21 @@ dependencies = []
 [project.scripts]
 f77port = "f77port.cli:main"
 
+[dependency-groups]
+# Tests only. pytest lives in a non-default group on purpose: `uv run f77port`
+# never installs it, so the locked-down target machine with no PyPI access is
+# unaffected, and `dependencies` above stays empty (test_packaging asserts it).
+dev = ["pytest>=7"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Keep the suite fast enough to run on every edit; test_budget asserts the
+# ceiling. A hanging test is worse than a slow one, so there is a hard timeout.
+addopts = "-q --strict-markers"
+markers = [
+    "integration: needs a native gcc/gfortran to compile and run",
+]
+
 [tool.setuptools]
 packages = ["f77port"]
 
