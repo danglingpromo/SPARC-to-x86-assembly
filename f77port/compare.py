@@ -396,6 +396,15 @@ class Report:
     #: floating-point work. That is a clean result, not a parse failure: a date
     #: routine or a string handler legitimately has no FP in it.
     no_fp: bool = False
+    #: Instruction lines normalization rewrote, and how many there were before.
+    #: ``changed_lines / max(before_lines, 1)`` is the change fraction. The
+    #: ratio and leak checks say whether the result is right; this says whether
+    #: the tool had to touch the file to get there. A routine that already had
+    #: the guard and no FMA reports 0 and a PASS, which is a different fact
+    #: from one that needed 40% of its instructions rewritten to reach the same
+    #: PASS.
+    changed_lines: int = 0
+    before_lines: int = 0
 
     @property
     def loop_verdict_fails(self) -> bool:
@@ -545,6 +554,11 @@ class Report:
         parts.append(f"sp={self.sparc_hist.total_fp}")
         parts.append(f"x86={self.x86_hist.total_fp}")
         parts.append(f"unf={self.ratios.unroll_factor:.2f}")
+        # How much of the listing normalization rewrote. 0 means the assembly
+        # was already correct and nothing changed; the fraction is
+        # changed/before. The ratio and leak checks say whether the result is
+        # right, not whether the tool had to touch the file to get there.
+        parts.append(f"chg={self.changed_lines}/{self.before_lines}")
         if self.loop_ratios is None:
             parts.append("loop=-")
         elif self.loop_verdict_fails:
@@ -567,6 +581,13 @@ class Report:
         out.append(f"  SPARC total FP ops: {self.sparc_hist.total_fp}")
         out.append(f"  x86   total FP ops: {self.x86_hist.total_fp}")
         out.append(f"  inferred unroll factor (SPARC/x86): {self.ratios.unroll_factor:.2f}")
+        # How much of the listing normalization rewrote. 0 means the assembly
+        # was already correct and nothing changed. The ratio and leak checks
+        # say whether the result is right, not whether the tool had to touch
+        # the file to get there.
+        out.append(f"  instruction lines changed: {self.changed_lines} "
+                   f"of {self.before_lines} "
+                   f"({self.changed_lines / max(self.before_lines, 1) * 100:.1f}%)")
         out.append("")
         out.append("  class     SPARC   x86")
         for k in sorted(set(self.ratios.sparc) | set(self.ratios.x86)):
@@ -627,6 +648,43 @@ class Report:
                 out.append(f"    {k:<9} {lr.sparc.get(k, 0):>6} "
                            f"{lr.x86.get(k, 0):>6}")
         return "\n".join(out)
+
+
+def _instruction_texts(lines: list[Line]) -> list[str]:
+    """The canonical text of every instruction line, in order.
+
+    Labels and directives are dropped: normalization rewrites instructions and
+    may renumber labels, so counting a label as a change would report churn
+    that did not happen.
+    """
+    return [ln.text for ln in lines if ln.kind is Kind.INSTR]
+
+
+def change_metric(before: list[Line], after: list[Line]) -> tuple[int, int]:
+    """How many instruction lines differ, and how many there were.
+
+    A real sequence diff, not a positional compare. Normalization inserts the
+    guard at entry and before each return, so every later instruction shifts;
+    comparing position by position would call the whole tail "changed" when
+    only the insertions are new. That overstates the work and hides the fact
+    that the arithmetic is untouched -- which is the thing the reader wants to
+    know.
+
+    The count is the number of lines inserted, deleted or replaced. That is
+    the number of lines a reader would have to look at to see what the tool
+    did.
+    """
+    import difflib
+
+    a = _instruction_texts(before)
+    b = _instruction_texts(after)
+    changed = 0
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+            None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        changed += max(i2 - i1, j2 - j1)
+    return changed, len(a)
 
 
 def _looks_like_binary(lines: list[Line], text: str) -> bool:

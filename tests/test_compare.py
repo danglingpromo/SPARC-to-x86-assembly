@@ -431,3 +431,48 @@ class TestTrustedLoopFailureIsAVerdict:
         res = sets.analyze(d, "t", sun_flags=["-g", "-O"], write=False)
         assert res.verdict == "FAIL"
         assert not res.report.ok
+
+
+class TestChangeMetric:
+    """How much of the listing normalization actually rewrote.
+
+    The ratio and leak checks say whether the result is right; this says
+    whether the tool had to touch the file to get there. A routine that already
+    had the guard and no FMA reports 0 and a PASS, which is a different fact
+    from one that needed 40% of its instructions rewritten to reach the same
+    PASS.
+    """
+
+    def test_identical_listings_change_nothing(self):
+        text = "\tmovss\t(%rdi), %xmm0\n\taddss\t%xmm0, %xmm0\n\tret\n"
+        lines = asmparse.parse(text, asmparse.X86)
+        changed, before = compare.change_metric(lines, lines)
+        assert changed == 0
+        assert before == 3
+
+    def test_inserted_guard_counts_as_changes(self):
+        before = asmparse.parse("\tmovss\t(%rdi), %xmm0\n\tret\n",
+                                asmparse.X86)
+        after = asmparse.parse(
+            "\tstmxcsr\t-16(%rbp)\n\tmovss\t(%rdi), %xmm0\n"
+            "\tldmxcsr\t-16(%rbp)\n\tret\n", asmparse.X86)
+        changed, n = compare.change_metric(before, after)
+        assert n == 2
+        # Two insertions, not a shifted tail: the diff must not call the
+        # untouched movss and ret "changed" just because they moved down.
+        assert changed == 2
+
+    def test_labels_and_directives_are_not_changes(self):
+        """Normalization may renumber labels; that is not a rewrite."""
+        before = asmparse.parse(".L1:\n\tmovss\t(%rdi), %xmm0\n",
+                                asmparse.X86)
+        after = asmparse.parse(".L9:\n\tmovss\t(%rdi), %xmm0\n",
+                               asmparse.X86)
+        changed, _ = compare.change_metric(before, after)
+        assert changed == 0
+
+    def test_receipt_reports_the_fraction(self, fixtures_dir):
+        sparc = (fixtures_dir / "sample.sparc.s").read_text()
+        x86 = (fixtures_dir / "sample.x86.s").read_text()
+        rep = compare.build_report(sparc, x86)
+        assert "chg=" in rep.receipt("t")

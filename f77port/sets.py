@@ -39,6 +39,8 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 
+from . import asmparse
+
 from . import compare, normalize as norm_mod, flags as flags_mod
 
 #: suffix -> kind
@@ -207,6 +209,15 @@ class AnalysisResult:
     notes: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     diffs: dict[str, tuple[int, int]] = field(default_factory=dict)
+    #: Instruction lines normalization rewrote, and how many there were before.
+    #: ``changed_lines / max(before_lines, 1)`` is the change fraction. The
+    #: ratio and leak checks say whether the result is right; this says whether
+    #: the tool had to touch the file to get there. A routine that already had
+    #: the guard and no FMA reports 0 and a PASS, which is a different fact
+    #: from one that needed 40% of its instructions rewritten to reach the same
+    #: PASS.
+    changed_lines: int = 0
+    before_lines: int = 0
     #: Other files in the directory that parse as real listings. Non-empty only
     #: when the supplied reference was not assembly, and it is the difference
     #: between "your file is wrong, fix it" and "the listing is sitting right
@@ -545,6 +556,15 @@ def analyze(directory: pathlib.Path | str,
         b, a = before.get(key, 0), after.get(key, 0)
         if a != b:
             res.diffs[key] = (b, a)
+
+    # How much of the listing normalization actually rewrote. The ratio and
+    # leak checks say whether the *result* is right; this says whether the tool
+    # had to touch the file to get there. A routine that already had the guard
+    # and no FMA reports 0.0 and a PASS, which is a different fact from one
+    # that needed 40% of its instructions rewritten to reach the same PASS.
+    res.changed_lines, res.before_lines = compare.change_metric(
+        asmparse.parse(x86_text, asmparse.X86),
+        asmparse.parse(norm.text, asmparse.X86))
 
     # --- 5. write outputs ----------------------------------------------
     #
