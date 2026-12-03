@@ -83,6 +83,22 @@ _PAD = _NCHARS * 5 - _NBYTES * 8    # 0 -- no padding at all
 #: Sentinel for "no class diverged" in the 4-bit worst_class field.
 _NO_CLASS = 15
 
+#: First token of the side that failed to parse, bucketed. Knowing *what* the
+#: bad file starts with distinguishes the failure modes that look identical in
+#: the flag bits -- a build log ("compiling", "f77", "rc=") and a Fortran
+#: source ("subroutine") both report build_log or wrong_lang, and a truncated
+#: listing reports empty with no clue why.
+_TOKEN = {
+    "": 0, "-": 0,
+    "compiling": 1, "f77": 1, "gfortran": 1, "gcc": 1, "rc=": 1,
+    "subroutine": 2, "program": 2, "function": 2, "module": 2,
+    "block": 2, "real": 2, "dimension": 2, "implicit": 2,
+    ".file": 3, ".text": 3, ".section": 3, ".globl": 3,
+    "!": 4, "#": 4, "c": 4, "\\x7fELF": 5, "elf": 5,
+}
+_TOKEN_R = {0: "", 1: "build-cmd", 2: "fortran", 3: "asm", 4: "prose",
+            5: "binary"}
+
 
 def _mask(names) -> int:
     """Bitmask of class names.
@@ -120,6 +136,26 @@ def _verdict_of(rep) -> str:
     if rep.ratios.ok and rep.leaks.clean:
         return "PASS"
     return "FAIL"
+
+
+def _first_token_bucket(rep) -> int:
+    """Bucket the first token of whichever side failed to parse."""
+    raw = str(getattr(rep, "first_token", "-") or "-")
+    if raw.startswith("\x7fELF"):
+        return 5
+    tok = raw.strip().lower()
+    if tok in _TOKEN:
+        return _TOKEN[tok]
+    for key, val in sorted(_TOKEN.items(), key=lambda kv: -len(kv[0])):
+        if key and tok.startswith(key):
+            return val
+    # Wrapper scripts name their status fields variously: sparc_compiler_rc=0,
+    # x86_rc=0, rc=0. A leading <word>_rc= is a build command even when the
+    # token is not in the table above.
+    import re
+    if re.match(r"^[a-z_][a-z0-9_]*_?(rc|status|result)=", tok):
+        return 1
+    return 0
 
 
 def _worst_class(rep) -> int:
@@ -215,7 +251,7 @@ def encode(rep, verdict: str | None = None) -> str:
     sp = _cap(rep.ratios.sparc_total if rep is not None else 0)
     xb = _cap(rep.ratios.x86_total if rep is not None else 0)
 
-    b6 = _worst_class(rep)
+    b6 = _worst_class(rep) | (_first_token_bucket(rep) << 4)
 
     loop_dev = 0
     if lr is not None:
@@ -273,8 +309,9 @@ def decode(code: str) -> dict:
         "worst_deviation": dev / 255.0,
         "sparc_total": sparc_total,
         "x86_total": x86_total,
-        "worst_class": (CLASS_ORDER[b6] if b6 < len(CLASS_ORDER)
+        "worst_class": (CLASS_ORDER[b6 & 0xF] if (b6 & 0xF) < len(CLASS_ORDER)
                         else ""),
+        "first_token": _TOKEN_R.get((b6 >> 4) & 0xF, ""),
         "loop_deviation": loop_dev / 255.0,
         "only_in_sparc": _unmask(only_s),
         "only_in_x86": _unmask(only_x),
@@ -298,6 +335,8 @@ def describe(code: str) -> str:
         parts.append(f"not-text={d['binary']}")
     if d["no_fp"]:
         parts.append("nofp=1")
+    if d["first_token"]:
+        parts.append(f"first={d['first_token']}")
     if d["only_in_sparc"]:
         parts.append("only-sparc=" + ",".join(d["only_in_sparc"]))
     if d["only_in_x86"]:

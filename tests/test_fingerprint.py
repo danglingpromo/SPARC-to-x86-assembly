@@ -295,6 +295,50 @@ class TestRealReports(unittest.TestCase):
         self.assertFalse(d["leaks_clean"])
 
 
+class TestFirstToken(unittest.TestCase):
+    """The code must say what the unparseable file actually starts with.
+
+    A build log and a Fortran source both produce a FAIL with sp=0, and the
+    flag bits alone cannot separate them. The first token does: 'compiling'
+    means the wrapper captured its own command line, 'subroutine' means the
+    wrong file was supplied, '.file' means the listing is real and the failure
+    is elsewhere.
+    """
+
+    def _with_token(self, tok):
+        rep = _Rep(_Ratios({}, {"FADD": 1}), empty=True, empty_side="sparc")
+        rep.first_token = tok
+        return fp.decode(fp.encode(rep))
+
+    def test_build_command_recognised(self):
+        self.assertEqual(self._with_token("compiling")["first_token"],
+                         "build-cmd")
+        self.assertEqual(self._with_token("f77")["first_token"], "build-cmd")
+        self.assertEqual(self._with_token("sparc_compiler_rc=0")["first_token"],
+                         "build-cmd")
+
+    def test_fortran_source_recognised(self):
+        self.assertEqual(self._with_token("subroutine")["first_token"],
+                         "fortran")
+        self.assertEqual(self._with_token("PROGRAM")["first_token"], "fortran")
+
+    def test_assembly_recognised(self):
+        self.assertEqual(self._with_token(".file")["first_token"], "asm")
+        self.assertEqual(self._with_token(".section")["first_token"], "asm")
+
+    def test_binary_recognised(self):
+        self.assertEqual(self._with_token("\x7fELF")["first_token"], "binary")
+
+    def test_unknown_token_is_empty_not_wrong(self):
+        self.assertEqual(self._with_token("zebra")["first_token"], "")
+
+    def test_describe_reports_the_token(self):
+        rep = _Rep(_Ratios({}, {"FADD": 1}), empty=True, empty_side="sparc",
+                   build_log="sparc")
+        rep.first_token = "compiling"
+        self.assertIn("first=build-cmd", fp.describe(fp.encode(rep)))
+
+
 class TestDescribe(unittest.TestCase):
     def test_describe_names_the_worst_class(self):
         text = fp.describe(fp.encode(_pass_rep()))
