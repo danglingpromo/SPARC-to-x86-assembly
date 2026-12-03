@@ -184,6 +184,58 @@ def loop_bodies(lines: list[Line], dialect: str) -> list[LoopBody]:
     return bodies
 
 
+def _backward_branch_count(lines: list[Line], dialect: str) -> int:
+    """How many backward branches fall inside this slice."""
+    labels = _label_index(lines)
+    n = 0
+    for i, ln in enumerate(lines):
+        if ln.kind is not Kind.INSTR:
+            continue
+        if classify(dialect, ln.mnemonic, ln.operands) is not OpClass.BRANCH:
+            continue
+        target = _branch_target(ln, dialect)
+        if target is None or target not in labels:
+            continue
+        if labels[target] < i:
+            n += 1
+    return n
+
+
+def loop_body_strict(lines: list[Line], dialect: str) -> LoopBody | None:
+    """Return the body of a genuine loop, or None.
+
+    A real loop branches back to its own start and contains no other backward
+    branch. Branch-heavy straight-line code (binary search with an arithmetic
+    IF at every node, long IF-chains) produces backward branches whose spans
+    overlap and swallow unrelated code; taking the largest of those and
+    comparing it against the largest on the other machine compares two
+    arbitrary, different regions. Requiring a single backward branch inside the
+    body rejects those spans while still finding real loops.
+    """
+    labels = _label_index(lines)
+    for i in range(len(lines) - 1, -1, -1):
+        ln = lines[i]
+        if ln.kind is not Kind.INSTR:
+            continue
+        if classify(dialect, ln.mnemonic, ln.operands) is not OpClass.BRANCH:
+            continue
+        target = _branch_target(ln, dialect)
+        if target is None or target not in labels:
+            continue
+        start = labels[target]
+        if start >= i:
+            continue
+        end = _delay_slot_end(lines, i, dialect)
+        body = lines[start:end + 1]
+        if _backward_branch_count(body, dialect) > 1:
+            continue  # span swallows other loops or unrelated control flow
+        h = histogram(body, dialect)
+        if h.total_fp == 0:
+            continue
+        return LoopBody(start, end, body, h.total_fp)
+    return None
+
+
 def dominant_body(lines: list[Line], dialect: str) -> LoopBody | None:
     bodies = loop_bodies(lines, dialect)
     if not bodies:
@@ -292,6 +344,13 @@ class Report:
     sparc_loop: LoopBody | None
     x86_loop: LoopBody | None
     loop_ratios: RatioComparison | None
+    #: True when the loop bodies were selected by a genuine backward branch
+    #: from the *last* instruction of the body, rather than by the heuristic
+    #: fallback. Only reliable selections are allowed to influence the verdict:
+    #: branch-heavy code (binary search, arithmetic IF chains) produces many
+    #: overlapping candidate "loops" and the largest one picked on each side is
+    #: not necessarily the same region, so a ratio delta there is meaningless.
+    loop_trusted: bool = False
     #: True when neither listing yielded a single FP operation. Ratio
     #: comparison is vacuously "OK" on empty input, so a garbled or non-SPARC
     #: file would otherwise report a confident PASS on nothing.
@@ -481,9 +540,20 @@ class Report:
             out.append(f"  x86   body lines {self.x86_loop.start_idx}-"
                        f"{self.x86_loop.end_idx}, {self.x86_loop.fp_count} FP ops")
             lr = self.loop_ratios
-            state = "OK" if lr.ok else "FAIL"
-            out.append(f"  loop ratio check: {state} "
-                       f"(worst deviation {lr.worst_deviation:.3f})")
+            if not self.loop_trusted:
+                # The bodies were chosen by the largest-FP heuristic, not by a
+                # genuine branch back to their own start. On branch-heavy code
+                # that picks different regions on each side, so the delta says
+                # nothing about the port. Printing FAIL here produced the
+                # self-contradicting report "loop ratio check: FAIL" directly
+                # above "VERDICT: PASS".
+                out.append(f"  loop ratio check: skipped "
+                           f"(heuristic bodies, deviation "
+                           f"{lr.worst_deviation:.3f} is not evidence)")
+            else:
+                state = "OK" if lr.ok else "FAIL"
+                out.append(f"  loop ratio check: {state} "
+                           f"(worst deviation {lr.worst_deviation:.3f})")
             for k in sorted(set(lr.sparc) | set(lr.x86)):
                 out.append(f"    {k:<9} {lr.sparc.get(k, 0):>6} "
                            f"{lr.x86.get(k, 0):>6}")
@@ -636,8 +706,16 @@ def build_report(sparc_text: str, x86_text: str) -> Report:
     xh = histogram(x_lines, X86)
     leaks = leak_check(xh)
     ratios = compare_ratios(sh, xh)
-    s_loop = dominant_body(s_lines, SPARC)
-    x_loop = dominant_body(x_lines, X86)
+    s_loop = loop_body_strict(s_lines, SPARC)
+    x_loop = loop_body_strict(x_lines, X86)
+    loop_trusted = s_loop is not None and x_loop is not None
+    if not loop_trusted:
+        # Fall back to the heuristic for *display* only. Branch-heavy code
+        # (binary search, arithmetic-IF chains) yields many overlapping
+        # candidates and the largest on each side need not be the same region,
+        # so the delta must not be treated as evidence.
+        s_loop = s_loop or dominant_body(s_lines, SPARC)
+        x_loop = x_loop or dominant_body(x_lines, X86)
     loop_ratios = None
     if s_loop and x_loop:
         loop_ratios = compare_ratios(histogram(s_loop.lines, SPARC),
@@ -709,6 +787,9 @@ def build_report(sparc_text: str, x86_text: str) -> Report:
         first = _first_token(x_lines)
     elif empty_side == "both" or build_log == "both":
         first = _first_token(s_lines)
-    return Report(sh, xh, leaks, ratios, s_loop, x_loop, loop_ratios, empty,
+    # loop_trusted goes next to the loop fields it qualifies; keeping it at the
+    # end would silently shift every later positional argument.
+    return Report(sh, xh, leaks, ratios, s_loop, x_loop, loop_ratios,
+                  loop_trusted, empty,
                   empty_side, first, swapped, wrong_lang, binary, build_log,
                   no_fp)

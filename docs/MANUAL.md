@@ -132,6 +132,32 @@ Each flag removes one cause of divergence:
 `-O1` matches the SPARC `-O` level without enabling vectorisation. Raise it only
 after the arithmetic matches.
 
+`-O1` is the right default for *verifying* the port, but it is the wrong level
+for *inspecting* it. Two things vanish under optimisation that you may need to
+see:
+
+* **Side-effect-free code is deleted.** A subroutine whose only writes are to
+  locals it never returns, or a dead branch that cannot be taken, can compile
+  to a bare `ret`. Compare a 300-instruction SPARC listing against a two-line
+  x86 listing and the ratio check has nothing left to work with.
+* **Instruction counts stop matching the source.** `-O` folds constant
+  comparisons, shares common subexpressions and hoists loop-invariant work, so
+  the number of `add`/`mul` operations no longer corresponds one-to-one with the
+  Fortran statements. That is normal and not a porting defect.
+
+When a routine looks suspiciously small, or you want to explain a numeric
+difference by reading the code, rebuild both sides at `-O0`:
+
+```
+gfortran ... -O0 -S name.x86.f -o name.x86.s
+f77      ... -O  -S name.sparc.f -o name.sparc.s   # Sun has no -O0 equivalent
+```
+
+The mismatch is unavoidable and deliberate: Sun's `f77` offers `-O` as its
+lowest optimisation level, so the SPARC reference is always at least `-O`. What
+matters is that the *set of arithmetic operations* agrees, not their count; the
+tool compares class ratios for exactly that reason.
+
 `-KPIC` is numerically irrelevant; it maps to `-fPIC`.
 
 `-r8` and `-i8` are warned about rather than translated, because
