@@ -24,6 +24,23 @@ class Histogram:
         if cls in FP_CLASSES:
             self.total_fp += 1
 
+    @property
+    def total_ops(self) -> int:
+        """Every classified operation, FP or not."""
+        return sum(self.counts.values())
+
+    @property
+    def has_fp_evidence(self) -> bool:
+        """True if this side shows any sign of being floating-point code.
+
+        Counts FP_CLASSES *and* VARIANCE_CLASSES. The distinction matters both
+        ways: a file that is nothing but FMA leaks has total_fp == 0 yet is
+        plainly floating-point code, while a page of prose or an object file
+        classifies entirely as OTHER and is plainly not.
+        """
+        return self.total_fp > 0 or any(
+            self.counts.get(c, 0) for c in VARIANCE_CLASSES)
+
     def fp_only(self) -> dict[OpClass, int]:
         return {c: n for c, n in self.counts.items() if c in FP_CLASSES}
 
@@ -248,13 +265,46 @@ class Report:
     #: comparison is vacuously "OK" on empty input, so a garbled or non-SPARC
     #: file would otherwise report a confident PASS on nothing.
     empty: bool = False
+    #: Which side parsed nothing: "", "sparc", "x86" or "both".
+    #: A one-sided zero is a much more specific failure than both-empty: it
+    #: almost always means the wrong file was given for that side, because the
+    #: other side parsed fine.
+    empty_side: str = ""
+    #: First instruction-like token seen on the side that failed to parse, so
+    #: the receipt can show what the tool actually saw.
+    first_token: str = "-"
+    #: "" normally; "sparc-is-x86" or "x86-is-sparc" when the file on one side
+    #: only parses as the other dialect. That is a mis-supplied file, not a
+    #: rounding difference, and saying so saves the reader a long detour.
+    swapped: str = ""
+    #: "sparc" or "x86" when that side's file reads as Fortran source rather
+    #: than assembly. Also a mis-supplied file, and just as misleading to report
+    #: as a ratio failure.
+    wrong_lang: str = ""
+    #: "sparc" or "x86" when that side's file is an object file or other
+    #: non-textual data rather than a listing.
+    binary: str = ""
+
+    @property
+    def expect_hint(self) -> str:
+        """What the unparsed side should have been, phrased for a receipt."""
+        if self.empty_side == "sparc":
+            return "sparc-asm"
+        if self.empty_side == "x86":
+            return "x86-asm"
+        return "asm-both"
 
     def receipt(self, name: str = "") -> str:
         """One line, under 100 characters where possible, meant to be retyped.
 
-        Format::
+        Format when both sides parsed::
 
-            NAME: FAIL mix=+fma/x87 dev=0.667 sp=13 x86=12 unf=1.08 loop=1.00
+            NAME: FAIL mix=fma dev=0.667(fadd) sp=13 x86=12 unf=1.08 loop=1.00
+
+        Format when a side yielded no FP operations at all, which means that
+        file is almost certainly the wrong one::
+
+            NAME: FAIL unparsed=sparc expect=sparc first=not asm at all
 
         Every field is a fixed short key so the line stays parseable by eye and
         by a human relaying it. ``dev`` is the worst class-share deviation at
@@ -265,6 +315,37 @@ class Report:
         verdict = "EMPTY" if self.empty else (
             "PASS" if self.ratios.ok and self.leaks.clean else "FAIL")
         parts = [f"{name}:" if name else "report:", verdict]
+
+        # A one-sided zero means that file is not what it claims to be. Saying
+        # "mix=clean dev=0.500(fadd)" here is worse than useless: it reads like
+        # a real comparison and sends the reader hunting for a rounding bug in a
+        # file that was never parsed. Name the side and stop pretending.
+        if self.swapped:
+            other = "x86" if self.swapped == "sparc-is-x86" else "sparc"
+            parts += [f"swapped={self.swapped}",
+                      f"fix=rename so {other} is the {other} file",
+                      f"first={self.first_token}"]
+            return " ".join(parts)
+
+        if self.binary:
+            parts += [f"not-text={self.binary}",
+                      f"fix={self.binary} file is binary; use the .s listing, "
+                      f"not the object"]
+            return " ".join(parts)
+
+        if self.wrong_lang:
+            parts += [f"not-asm={self.wrong_lang}",
+                      f"fix={self.wrong_lang} file is Fortran source, not asm",
+                      f"first={self.first_token}"]
+            return " ".join(parts)
+
+        if self.empty_side:
+            parts.append(f"unparsed={self.empty_side}")
+            parts.append(f"expect={self.expect_hint}")
+            parts.append(f"sp={self.sparc_hist.total_fp}")
+            parts.append(f"x86={self.x86_hist.total_fp}")
+            parts.append(f"first={self.first_token}")
+            return " ".join(parts)
 
         bad = sorted(self.leaks.leaks)
         parts.append("mix=" + ("clean" if not bad else ",".join(bad)))
@@ -349,6 +430,106 @@ class Report:
         return "\n".join(out)
 
 
+def _looks_like_binary(lines: list[Line], text: str) -> bool:
+    """True if the input is an object file or something else non-textual.
+
+    'f77 -- -S' writes text. An ELF object renamed to .s is the classic
+    missupply: it has no mnemonics at all, so every instruction lands in OTHER
+    and the report reads as a computation mismatch.
+    """
+    if text.startswith("\x7fELF"):
+        return True
+    # Non-printable content anywhere in the first few KB is decisive enough.
+    sample = text[:4096]
+    if not sample:
+        return False
+    nontext = sum(1 for ch in sample
+                  if ch not in "\t\n\r" and (ord(ch) < 32 or ord(ch) == 127))
+    return nontext > len(sample) * 0.10
+
+
+def _first_token(lines: list[Line]) -> str:
+    """First meaningful token in a listing, for diagnosing a wrong file.
+
+    Skips anything that is not real content: comments, assembler directives, and
+    junk that the wrong dialect's tokenizer turns into a pseudo-mnemonic. That
+    last case matters: parse an x86 listing as SPARC and '#' becomes a mnemonic,
+    so naive extraction reports 'first=#' and tells the reader nothing. Getting
+    'pushq' instead is what makes the diagnosis obvious.
+    """
+    def meaningful(tok: str) -> bool:
+        if not tok:
+            return False
+        if tok[0] in "#!;@*" or tok.startswith((".", "/*")):
+            return False
+        return any(c.isalpha() for c in tok)
+
+    for ln in lines:
+        if ln.kind is Kind.INSTR and meaningful(ln.mnemonic or ""):
+            return ln.mnemonic[:24]
+    for ln in lines:
+        raw = ln.raw.strip()
+        if not raw:
+            continue
+        head = raw.split()[0]
+        if meaningful(head):
+            return head[:24]
+    return "-"
+
+
+#: Tokens that only appear in Fortran source, never in an assembly listing.
+#: Used to tell "wrong file supplied" apart from "files genuinely differ".
+_FORTRAN_MARKERS = (
+    "program", "subroutine", "function", "implicit", "integer", "real",
+    "double", "complex", "logical", "character", "dimension", "common",
+    "parameter", "write", "read", "format", "continue", "return", "enddo",
+    "endif", "call", "allocate", "data", "external", "intrinsic", "save",
+)
+
+
+def _looks_like_fortran(lines: list[Line]) -> bool:
+    """True if the text reads as Fortran source rather than an assembly listing."""
+    hits = 0
+    for ln in lines:
+        raw = ln.raw.strip().lower()
+        if not raw or raw[0] in "c*!#":
+            continue
+        head = raw.split()[0].rstrip("(:,")
+        if head in _FORTRAN_MARKERS:
+            hits += 1
+            if hits >= 2:
+                return True
+    return False
+    """First meaningful token in a listing, for diagnosing a wrong file.
+
+    Skips anything that is not real content: comments, assembler directives, and
+    junk that the wrong dialect's tokenizer turns into a pseudo-mnemonic. That
+    last case matters: parse an x86 listing as SPARC and '#' becomes a mnemonic,
+    so naive extraction reports 'first=#' and tells the reader nothing. Getting
+    'pushq' instead is what makes the diagnosis obvious.
+    """
+    def meaningful(tok: str) -> bool:
+        if not tok:
+            return False
+        # Comment leaders and directive dots are not code.
+        if tok[0] in "#!;@*" or tok.startswith((".", "/*")):
+            return False
+        # A token with no letters is punctuation debris from mis-tokenising.
+        return any(c.isalpha() for c in tok)
+
+    for ln in lines:
+        if ln.kind is Kind.INSTR and meaningful(ln.mnemonic or ""):
+            return ln.mnemonic[:24]
+    for ln in lines:
+        raw = ln.raw.strip()
+        if not raw:
+            continue
+        head = raw.split()[0]
+        if meaningful(head):
+            return head[:24]
+    return "-"
+
+
 def build_report(sparc_text: str, x86_text: str) -> Report:
     s_lines = asmparse.parse(sparc_text, SPARC)
     x_lines = asmparse.parse(x86_text, X86)
@@ -362,5 +543,46 @@ def build_report(sparc_text: str, x86_text: str) -> Report:
     if s_loop and x_loop:
         loop_ratios = compare_ratios(histogram(s_loop.lines, SPARC),
                                      histogram(x_loop.lines, X86))
-    empty = sh.total_fp == 0 and xh.total_fp == 0
-    return Report(sh, xh, leaks, ratios, s_loop, x_loop, loop_ratios, empty)
+    empty = not sh.has_fp_evidence and not xh.has_fp_evidence
+    if empty:
+        empty_side = "both"
+    elif not sh.has_fp_evidence:
+        empty_side = "sparc"
+    elif not xh.has_fp_evidence:
+        empty_side = "x86"
+    else:
+        empty_side = ""
+
+    # A mis-supplied file still parses into *some* instructions, they are simply
+    # all unrecognised (OTHER). Re-parsing each side as the opposite dialect
+    # answers the only question worth asking: would this file have made sense
+    # the other way round? If so, say so -- that is a one-second fix, whereas
+    # the ratio report would send the reader hunting for a rounding bug.
+    swapped = ""
+    wrong_lang = ""
+    binary = ""
+    if sh.total_fp == 0 and xh.total_fp > 0:
+        if _looks_like_binary(s_lines, sparc_text):
+            binary = "sparc"
+        elif _looks_like_fortran(s_lines):
+            wrong_lang = "sparc"
+        elif histogram(s_lines, X86).total_fp > 0:
+            swapped = "sparc-is-x86"
+    elif xh.total_fp == 0 and sh.total_fp > 0:
+        if _looks_like_binary(x_lines, x86_text):
+            binary = "x86"
+        elif _looks_like_fortran(x_lines):
+            wrong_lang = "x86"
+        elif histogram(x_lines, SPARC).total_fp > 0:
+            swapped = "x86-is-sparc"
+
+    first = "-"
+    if empty_side == "sparc" or swapped == "sparc-is-x86" or wrong_lang == "sparc":
+        first = _first_token(s_lines)
+    elif (empty_side == "x86" or swapped == "x86-is-sparc"
+          or wrong_lang == "x86"):
+        first = _first_token(x_lines)
+    elif empty_side == "both":
+        first = _first_token(s_lines)
+    return Report(sh, xh, leaks, ratios, s_loop, x_loop, loop_ratios, empty,
+                  empty_side, first, swapped, wrong_lang, binary)
