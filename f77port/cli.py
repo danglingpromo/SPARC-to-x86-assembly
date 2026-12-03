@@ -553,6 +553,73 @@ def cmd_pair(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# numeric
+# ---------------------------------------------------------------------------
+
+
+def cmd_numeric(args: argparse.Namespace) -> int:
+    """Probe a routine with generated inputs and diff the numbers."""
+    import pathlib
+    import tempfile
+
+    from . import numeric as num_mod
+
+    src = pathlib.Path(args.source)
+    if not src.is_file():
+        print(f"{PROG}: source not found: {src}", file=sys.stderr)
+        return 2
+    try:
+        sig = num_mod.parse_signature(src.read_text(errors="replace"))
+    except num_mod.NumericError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 2
+
+    driver = num_mod.generate_driver(sig, cases=max(1, args.cases))
+    if args.dump_driver:
+        print(driver)
+        return 0
+
+    if args.reference:
+        ref = pathlib.Path(args.reference)
+        if not ref.is_file():
+            print(f"{PROG}: reference not found: {ref}", file=sys.stderr)
+            return 2
+        # The reference came from the SPARC machine. Reproduce it here by
+        # building the same driver locally and diffing the two texts.
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                here = num_mod.compile_and_run(
+                    driver, [src], args.compiler or "gfortran",
+                    pathlib.Path(td), args.extra)
+        except num_mod.NumericError as exc:
+            print(f"{PROG}: {exc}", file=sys.stderr)
+            return 1
+        res = num_mod.compare_with_deviation(ref.read_text(), here)
+    else:
+        print(f"{PROG}: nothing to compare against", file=sys.stderr)
+        print(f"  run this driver on the SPARC machine, save its output, and "
+              f"pass it as --reference", file=sys.stderr)
+        print(f"  the driver was:\n", file=sys.stderr)
+        print(driver)
+        return 2
+
+    if args.json:
+        import json
+        print(json.dumps({
+            "routine": sig.name,
+            "match": res.ok,
+            "cases": res.cases,
+            "worst_case": res.worst_case,
+            "worst_deviation": res.worst_deviation,
+            "worst_deviation_pct": res.worst_deviation * 100,
+            "problems": res.problems,
+        }, indent=2))
+    else:
+        print(num_mod.format_result(res))
+    return 0 if res.ok else 3
+
+
+# ---------------------------------------------------------------------------
 # build-lib
 # ---------------------------------------------------------------------------
 
@@ -1013,6 +1080,37 @@ outputs:
     sp.add_argument("--fast", action="store_true",
                     help="use the performance flag mapping")
     sp.set_defaults(func=cmd_build_lib)
+
+    # -- numeric ----------------------------------------------------------
+    sp = sub.add_parser(
+        "numeric",
+        help="call the routine with generated inputs and diff the numbers",
+        description="Generate a Fortran driver from the routine's declarations, "
+                    "call it with a fixed set of inputs that exercises its "
+                    "branches, and compare the printed results. A number that "
+                    "matches is conclusive in a way an instruction-mix "
+                    "comparison is not: two compilers can emit different "
+                    "arithmetic sequences and still be bit-identical.",
+        formatter_class=_Formatter)
+    sp.add_argument("source", metavar="ROUTINE.F",
+                    help="Fortran source containing the routine to probe")
+    sp.add_argument("--name", metavar="ROUTINE",
+                    help="routine to probe, if the file has more than one "
+                         "(default: the first SUBROUTINE/FUNCTION found)")
+    sp.add_argument("--cases", type=int, default=3, metavar="N",
+                    help="number of input cases (default 3: the negative, "
+                         "zero and positive branches of a selector)")
+    sp.add_argument("--compiler", help="Fortran compiler (default gfortran)")
+    sp.add_argument("--extra", nargs="*", metavar="FLAG",
+                    help="extra compiler flags")
+    sp.add_argument("--dump-driver", action="store_true",
+                    help="print the generated driver and exit")
+    sp.add_argument("--reference", metavar="FILE",
+                    help="a saved probe output from the SPARC machine to diff "
+                         "against, instead of running the source here")
+    sp.add_argument("--json", action="store_true",
+                    help="print the result as JSON")
+    sp.set_defaults(func=cmd_numeric)
     sp.set_defaults(pair_sun_flags=None)
 
     # make -v/--verbose work after the subcommand too
