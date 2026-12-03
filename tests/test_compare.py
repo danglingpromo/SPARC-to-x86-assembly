@@ -231,6 +231,25 @@ class TestWrongFileDiagnosis(unittest.TestCase):
         # Must not pretend to have compared ratios.
         self.assertNotIn("dev=", line)
 
+    def test_build_log_is_named(self):
+        """A wrapper that redirects compiler output into the .s file.
+
+        Seen in practice:
+            adate: EMPTY unparsed=both expect=asm-both first=sparc_compile_rc=0
+        "unparsed=both" is true but says nothing about what to fix.
+        """
+        log = ("sparc_compile_rc=0\nsparc_compile_out=0\n"
+               "f77 -g -O -S adate.f\nadate.f(12): Warning: nothing\n")
+        rep = compare.build_report(log, log)
+        self.assertEqual(rep.build_log, "both")
+        line = rep.receipt("adate")
+        self.assertIn("build-log=both", line)
+        self.assertIn("not the .s listing", line)
+
+    def test_real_listing_is_not_a_build_log(self):
+        rep = compare.build_report(self.SPARC_OK, self.X86_OK)
+        self.assertEqual(rep.build_log, "")
+
     def test_fortran_source_supplied_as_sparc(self):
         rep = compare.build_report((FIX / "sample.f").read_text(), self.X86_OK)
         self.assertEqual(rep.wrong_lang, "sparc")

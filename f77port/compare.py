@@ -284,6 +284,10 @@ class Report:
     #: "sparc" or "x86" when that side's file is an object file or other
     #: non-textual data rather than a listing.
     binary: str = ""
+    #: "sparc", "x86", "both" when a side looks like a compiler/build log
+    #: rather than assembly. A wrapper that redirects the compiler's stdout into
+    #: the .s file produces exactly this.
+    build_log: str = ""
 
     @property
     def expect_hint(self) -> str:
@@ -324,6 +328,13 @@ class Report:
             other = "x86" if self.swapped == "sparc-is-x86" else "sparc"
             parts += [f"swapped={self.swapped}",
                       f"fix=rename so {other} is the {other} file",
+                      f"first={self.first_token}"]
+            return " ".join(parts)
+
+        if self.build_log:
+            parts += [f"build-log={self.build_log}",
+                      f"fix={self.build_log} file is compiler output, not the "
+                      f".s listing",
                       f"first={self.first_token}"]
             return " ".join(parts)
 
@@ -448,6 +459,31 @@ def _looks_like_binary(lines: list[Line], text: str) -> bool:
     return nontext > len(sample) * 0.10
 
 
+def _looks_like_build_log(lines: list[Line]) -> bool:
+    """True if the text reads as a compiler/build log rather than a listing.
+
+    This happens easily: a wrapper script writes ``f77 ... -S > out.s`` and the
+    shell captures the command echo, warnings and an ``rc=`` line into the same
+    file. The result has no instructions at all, so it parses to nothing and the
+    tool reports the file as unparsed without saying why.
+    """
+    markers = ("rc=", "returncode", "warning:", "error:", "note:",
+               "command line", "compiling", "f77 ", "gfortran ", "gcc ")
+    hits = 0
+    for ln in lines:
+        raw = ln.raw.strip()
+        if not raw:
+            continue
+        low = raw.lower()
+        for m in markers:
+            if low.startswith(m) or f" {m}" in low:
+                hits += 1
+                break
+        if hits >= 2:
+            return True
+    return False
+
+
 def _first_token(lines: list[Line]) -> str:
     """First meaningful token in a listing, for diagnosing a wrong file.
 
@@ -558,6 +594,19 @@ def build_report(sparc_text: str, x86_text: str) -> Report:
     # answers the only question worth asking: would this file have made sense
     # the other way round? If so, say so -- that is a one-second fix, whereas
     # the ratio report would send the reader hunting for a rounding bug.
+    # A build log has no instructions at all, so it must be detected before the
+    # emptiness verdict: "unparsed=both" is true but unhelpful, whereas
+    # "build-log=both" says what to go and fix.
+    build_log = ""
+    s_log = _looks_like_build_log(s_lines)
+    x_log = _looks_like_build_log(x_lines)
+    if s_log and x_log:
+        build_log = "both"
+    elif s_log:
+        build_log = "sparc"
+    elif x_log:
+        build_log = "x86"
+
     swapped = ""
     wrong_lang = ""
     binary = ""
@@ -577,12 +626,14 @@ def build_report(sparc_text: str, x86_text: str) -> Report:
             swapped = "x86-is-sparc"
 
     first = "-"
-    if empty_side == "sparc" or swapped == "sparc-is-x86" or wrong_lang == "sparc":
+    if (empty_side == "sparc" or swapped == "sparc-is-x86"
+            or wrong_lang == "sparc" or binary == "sparc"
+            or build_log == "sparc"):
         first = _first_token(s_lines)
     elif (empty_side == "x86" or swapped == "x86-is-sparc"
-          or wrong_lang == "x86"):
+          or wrong_lang == "x86" or binary == "x86" or build_log == "x86"):
         first = _first_token(x_lines)
-    elif empty_side == "both":
+    elif empty_side == "both" or build_log == "both":
         first = _first_token(s_lines)
     return Report(sh, xh, leaks, ratios, s_loop, x_loop, loop_ratios, empty,
-                  empty_side, first, swapped, wrong_lang, binary)
+                  empty_side, first, swapped, wrong_lang, binary, build_log)
