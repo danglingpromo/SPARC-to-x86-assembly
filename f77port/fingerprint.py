@@ -52,7 +52,7 @@ from __future__ import annotations
 
 import struct
 
-VERSION = 2
+VERSION = 3
 
 #: Crockford base32: no I, L, O or U. Confusable characters are folded on input.
 _ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -66,6 +66,12 @@ CLASS_ORDER = (
     "FMA", "PACKED", "TRANSC_INLINE", "X87",
 )
 
+#: The classes whose per-side counts are stored verbatim. These four cover the
+#: overwhelming majority of real numeric code, and knowing "sparc fadd=18,
+#: x86 fadd=18" is what turns "fadd share differs by 0.294" into a fact you can
+#: check. Every other class is still carried as set membership.
+COUNTED = ("FADD", "FMUL", "FSUB", "FCOM")
+
 _VERDICT = {"unknown": 0, "PASS": 1, "FAIL": 2, "EMPTY": 3}
 _VERDICT_R = {v: k for k, v in _VERDICT.items()}
 _SIDE = {"": 0, "sparc": 1, "x86": 2, "both": 3}
@@ -75,10 +81,10 @@ _SWAPPED_R = {v: k for k, v in _SWAPPED.items()}
 _LOOP = {None: 0, True: 1, False: 2}
 _LOOP_R = {v: k for k, v in _LOOP.items()}
 
-_STRUCT = struct.Struct(">BBBBBBBBHHHB")
-_NBYTES = _STRUCT.size          # 15
-_NCHARS = 24                    # ceil(15 * 8 / 5) == exactly 120 bits
-_PAD = _NCHARS * 5 - _NBYTES * 8    # 0 -- no padding at all
+_STRUCT = struct.Struct(">BBBBBBBBHHHBBBBBBBBB")
+_NBYTES = _STRUCT.size          # 23
+_NCHARS = 37                    # ceil(23 * 8 / 5) = 37 (185 bits, 1 pad)
+_PAD = _NCHARS * 5 - _NBYTES * 8    # 1
 
 #: Sentinel for "no class diverged" in the 4-bit worst_class field.
 _NO_CLASS = 15
@@ -198,12 +204,9 @@ def _from_b32(text: str) -> bytes:
 def _check_padding(text: str) -> None:
     """Reject a code whose padding bits are not zero.
 
-    The v2 layout is 15 bytes (120 bits) in 24 characters (120 bits), so there
-    are no padding bits and this is a no-op. It is kept deliberately: the
-    previous 14-byte layout had three padding bits, and a mistyped final
-    character decoded silently to the same report because the checksum covers
-    bytes rather than characters. If a future layout reintroduces padding, this
-    guard fires automatically.
+    22 bytes is 176 bits; 37 characters is 185 bits, so the last character
+    carries one padding bit. Without this check a typo in the final character
+    is invisible: the checksum covers bytes, not characters.
     """
     if _PAD == 0:
         return
@@ -216,8 +219,15 @@ def _check_padding(text: str) -> None:
             "wrong (typo?)")
 
 
-def encode(rep, verdict: str | None = None) -> str:
-    """Pack a Report into 29 typed characters (24 payload + 5 dashes)."""
+def encode(rep, verdict: str | None = None, cands: int = 0,
+           no_compiler: bool = False) -> str:
+    """Pack a Report into 29 typed characters (24 payload + 5 dashes).
+
+    ``cands`` is the number of other files in the directory that parse as real
+    listings (0-7). ``no_compiler`` records that the x86 listing was absent and
+    could not be generated. Neither is in the Report because they describe the
+    directory, not the comparison.
+    """
     if verdict is None:
         verdict = _verdict_of(rep)
 
@@ -242,7 +252,11 @@ def encode(rep, verdict: str | None = None) -> str:
 
     lr = getattr(rep, "loop_ratios", None)
     loop_state = None if lr is None else lr.ok
-    b2 = _LOOP.get(loop_state, 0) | ((VERSION & 0x7) << 2)
+    b2 = (_LOOP.get(loop_state, 0) | ((VERSION & 0x7) << 2)
+          | ((min(7, max(0, int(cands))) & 0x7) << 5))
+
+    if no_compiler:
+        b1 |= 0x80    # spare high bit of byte 1
 
     dev = 0
     if rep is not None:
@@ -263,8 +277,32 @@ def encode(rep, verdict: str | None = None) -> str:
                    if rep is not None else ())
     present_s = _mask(rep.ratios.sparc if rep is not None else ())
 
+    # Per-class counts for the four most common classes, both sides. This is
+    # what turns "fadd share differs by 0.294" into "sparc fadd=0, x86 fadd=18"
+    # -- a fact that can be checked against the listing instead of inferred.
+    def _n(d, cls):
+        """Look a class count up by either spelling.
+
+        RatioComparison dicts are keyed by the lowercase enum value ("fcom");
+        callers and tests may pass the uppercase name ("FCOM"). This is the
+        third place in this module where comparing them directly failed
+        silently, so the normalisation lives in one function.
+        """
+        if not d:
+            return 0
+        for k in (cls, cls.lower(), cls.upper()):
+            if k in d:
+                return d[k]
+        return 0
+
+    s_counts = [_cap(_n(rep.ratios.sparc if rep is not None else {}, c))
+                for c in COUNTED]
+    x_counts = [_cap(_n(rep.ratios.x86 if rep is not None else {}, c))
+                for c in COUNTED]
+
     body = (bytes((b0, b1, b2, dev, sp, xb, b6, loop_dev))
-            + struct.pack(">HHH", only_s, only_x, present_s))
+            + struct.pack(">HHH", only_s, only_x, present_s)
+            + bytes(s_counts) + bytes(x_counts))
     chk = sum(body) & 0xFF
     raw = body + bytes((chk,))
     h = _to_b32(raw)
@@ -284,11 +322,14 @@ def decode(code: str) -> dict:
     _check_padding(h)
     raw = _from_b32(h)
     (b0, b1, b2, dev, sp, xb, b6, loop_dev,
-     only_s, only_x, present_s, chk) = _STRUCT.unpack(raw)
+     only_s, only_x, present_s,
+     q0, q1, q2, q3, q4, q5, q6, q7, chk) = _STRUCT.unpack(raw)
+    s_counts = [q0, q1, q2, q3]
+    x_counts = [q4, q5, q6, q7]
     ver = (b2 >> 2) & 0x7
     if ver != VERSION:
         raise ValueError(f"fingerprint version {ver}, expected {VERSION}")
-    if (sum(raw[:14]) & 0xFF) != chk:
+    if (sum(raw[:22]) & 0xFF) != chk:
         raise ValueError("fingerprint checksum mismatch (typo?)")
     sparc_total = sp
     x86_total = xb
@@ -304,7 +345,9 @@ def decode(code: str) -> dict:
         "ratio_ok": bool((b1 >> 5) & 1),
         "leaks_clean": bool((b1 >> 6) & 1),
         "loop_trusted": bool((b1 >> 7) & 1),
+        "no_compiler": bool((b1 >> 3) & 1),
         "loop_ratio_ok": _LOOP_R.get(b2 & 3, None),
+        "candidates": (b2 >> 5) & 0x7,
         "unroll_factor": unroll,
         "worst_deviation": dev / 255.0,
         "sparc_total": sparc_total,
@@ -316,6 +359,8 @@ def decode(code: str) -> dict:
         "only_in_sparc": _unmask(only_s),
         "only_in_x86": _unmask(only_x),
         "present_sparc": _unmask(present_s),
+        "sparc_counts": {c: n for c, n in zip(COUNTED, s_counts)},
+        "x86_counts": {c: n for c, n in zip(COUNTED, x_counts)},
     }
 
 
@@ -337,11 +382,27 @@ def describe(code: str) -> str:
         parts.append("nofp=1")
     if d["first_token"]:
         parts.append(f"first={d['first_token']}")
+    if d["candidates"]:
+        parts.append(f"nearby={d['candidates']}")
+    if d["no_compiler"]:
+        parts.append("no-compiler=1")
     if d["only_in_sparc"]:
         parts.append("only-sparc=" + ",".join(d["only_in_sparc"]))
     if d["only_in_x86"]:
         parts.append("only-x86=" + ",".join(d["only_in_x86"]))
     parts.append(f"sp={d['sparc_total']} x86={d['x86_total']}")
+    # Per-class counts, SPARC/x86, only where either side is non-zero. This is
+    # the difference between "fadd share differs by 0.294" and "fadd 18/18,
+    # fcom 16/10" -- the latter can be checked against the listing.
+    diffs = []
+    for c in COUNTED:
+        s = d["sparc_counts"].get(c, 0)
+        x = d["x86_counts"].get(c, 0)
+        if s or x:
+            name = c.lower()
+            diffs.append(name if s == x else f"{name} {s}/{x}")
+    if diffs:
+        parts.append("cnt=" + ",".join(diffs))
     if d["present_sparc"]:
         parts.append("sparc-has=" + ",".join(
             c.lower() for c in d["present_sparc"]))

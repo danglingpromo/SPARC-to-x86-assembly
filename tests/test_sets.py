@@ -282,8 +282,10 @@ class TestSupportedCommand(unittest.TestCase):
         self.assertEqual(len(lines), 1,
                          f"expected exactly the code, got:\n{out}")
         code_text = lines[0]
-        self.assertRegex(code_text, r"^[0-9A-Z]{4}(-[0-9A-Z]{4}){5}$")
-        self.assertEqual(len(code_text), 29, code_text)
+        # 37 payload chars in 10 quads: nine full quads and a 1-char tail.
+        self.assertRegex(code_text,
+                         r"^[0-9A-Z]{4}(-[0-9A-Z]{4}){8}-[0-9A-Z]$")
+        self.assertEqual(len(code_text), 46, code_text)
 
     def test_supported_command_needs_no_compiler(self):
         """The target machine may have no Fortran compiler at all."""
