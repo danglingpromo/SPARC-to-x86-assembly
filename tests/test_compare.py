@@ -196,8 +196,10 @@ class TestVacuousInput(unittest.TestCase):
         self.assertIn("WARNING", rep.render())
 
     def test_garbage_listings_flagged(self):
+        # Both sides unparsed: the report must not claim a comparison happened.
         rep = compare.build_report("not asm at all\n", "still not asm\n")
-        self.assertTrue(rep.empty)
+        self.assertTrue(rep.empty_side)
+        self.assertRegex(rep.receipt("t"), r"unparsed=(both|sparc|x86)")
 
     def test_normal_listing_not_flagged(self):
         rep = compare.build_report(
@@ -205,6 +207,121 @@ class TestVacuousInput(unittest.TestCase):
             (FIX / "sample.x86.s").read_text())
         self.assertFalse(rep.empty)
         self.assertNotIn("WARNING", rep.render())
+
+
+class TestWrongFileDiagnosis(unittest.TestCase):
+    """A mis-supplied file must be named as such, not reported as a bad ratio.
+
+    The failure mode this prevents, seen in practice:
+        myFile: FAIL mix=clean dev=0.305(fadd) only=... sp=0 x86=59
+    `sp=0` means the SPARC side parsed nothing. Reporting a deviation there
+    reads like a real comparison and sends the reader looking for a rounding bug
+    in a file that was never understood.
+    """
+
+    SPARC_OK = (FIX / "sample.sparc.s").read_text()
+    X86_OK = (FIX / "sample.x86.s").read_text()
+
+    def test_swapped_files_are_named(self):
+        rep = compare.build_report(self.X86_OK, self.X86_OK)
+        self.assertEqual(rep.swapped, "sparc-is-x86")
+        line = rep.receipt("t")
+        self.assertIn("swapped=sparc-is-x86", line)
+        self.assertIn("rename", line)
+        # Must not pretend to have compared ratios.
+        self.assertNotIn("dev=", line)
+
+    def test_integer_only_code_is_a_clean_pass(self):
+        """A date routine has no FP in it. That is valid, not unparseable.
+
+        The first version of the emptiness test equated 'zero FP operations'
+        with 'not a listing', which reported perfectly good integer code as
+        unreadable.
+        """
+        asm = (".globl mydate_\n"
+               "mydate_:\n"
+               "\tpushq %rbp\n"
+               "\tmovq %rsp, %rbp\n"
+               "\tcall idate_\n"
+               "\tpopq %rbp\n"
+               "\tret\n")
+        rep = compare.build_report(asm, asm)
+        self.assertTrue(rep.no_fp)
+        self.assertEqual(rep.empty_side, "")
+        self.assertIn("nofp=1", rep.receipt("d"))
+        self.assertNotIn("unparsed", rep.receipt("d"))
+
+    def test_prose_is_not_a_listing(self):
+        """Prose classifies as INT by accident ('not', 'and', 'or' are x86).
+
+        Without requiring label structure, a page of text passed as a clean
+        no-FP result.
+        """
+        prose = "not asm at all\n###\n%d%d%d\nthe and or of it\n"
+        rep = compare.build_report(prose, prose)
+        self.assertFalse(rep.no_fp)
+        self.assertEqual(rep.empty_side, "both")
+        self.assertIn("unparsed", rep.receipt("p"))
+
+    def test_build_log_is_named(self):
+        """A wrapper that redirects compiler output into the .s file.
+
+        Seen in practice:
+            adate: EMPTY unparsed=both expect=asm-both first=sparc_compile_rc=0
+        "unparsed=both" is true but says nothing about what to fix.
+        """
+        log = ("sparc_compile_rc=0\nsparc_compile_out=0\n"
+               "f77 -g -O -S adate.f\nadate.f(12): Warning: nothing\n")
+        rep = compare.build_report(log, log)
+        self.assertEqual(rep.build_log, "both")
+        line = rep.receipt("adate")
+        self.assertIn("build-log=both", line)
+        self.assertIn("not the .s listing", line)
+
+    def test_real_listing_is_not_a_build_log(self):
+        rep = compare.build_report(self.SPARC_OK, self.X86_OK)
+        self.assertEqual(rep.build_log, "")
+
+    def test_fortran_source_supplied_as_sparc(self):
+        rep = compare.build_report((FIX / "sample.f").read_text(), self.X86_OK)
+        self.assertEqual(rep.wrong_lang, "sparc")
+        line = rep.receipt("t")
+        self.assertIn("not-asm=sparc", line)
+        self.assertIn("Fortran source", line)
+        self.assertNotIn("dev=", line)
+
+    def test_binary_supplied_as_sparc(self):
+        rep = compare.build_report("\x7fELF" + "\x00" * 200, self.X86_OK)
+        self.assertEqual(rep.binary, "sparc")
+        line = rep.receipt("t")
+        self.assertIn("not-text=sparc", line)
+        self.assertNotIn("dev=", line)
+
+    def test_empty_side_is_named(self):
+        rep = compare.build_report("", self.X86_OK)
+        self.assertEqual(rep.empty_side, "sparc")
+        self.assertIn("unparsed=sparc", rep.receipt("t"))
+
+    def test_fma_only_file_is_not_called_unparsed(self):
+        """FMA lives in VARIANCE_CLASSES, not FP_CLASSES.
+
+        A file containing only FMA leaks therefore has total_fp == 0. Treating
+        that as 'unparsed' would hide the single most important diagnosis the
+        tool makes, so the emptiness test uses total_ops instead.
+        """
+        rep = compare.build_report(self.SPARC_OK,
+                                   (FIX / "leaky.x86.s").read_text())
+        self.assertEqual(rep.empty_side, "")
+        self.assertEqual(rep.swapped, "")
+        line = rep.receipt("t")
+        self.assertIn("fma", line)
+        self.assertIn("dev=", line)
+
+    def test_correct_files_report_normally(self):
+        rep = compare.build_report(self.SPARC_OK, self.X86_OK)
+        self.assertEqual((rep.empty_side, rep.swapped, rep.wrong_lang,
+                          rep.binary), ("", "", "", ""))
+        self.assertIn("dev=", rep.receipt("t"))
 
 
 if __name__ == "__main__":

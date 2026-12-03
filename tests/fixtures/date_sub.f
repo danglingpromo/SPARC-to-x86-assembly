@@ -1,0 +1,16 @@
+C start $$
+      SUBROUTINE MYDATE (GREG)
+      CHARACTER*8 GREG
+      CHARACTER*4 DD, MM, YY
+      INTEGER*4 IARRAY(3)
+      EXTERNAL IDATE
+
+      CALL IDATE (IARRAY)
+      WRITE (DD,1000) 1000+ IARRAY(1)
+      WRITE (MM,1000) 1000+ IARRAY(2)
+      WRITE (YY,1000) IARRAY(3)
+1000  FORMAT(I4)
+      GREG = MM(3:4)//'/'//DD(3:4)//'/'//YY(3:4)
+
+      RETURN
+      END
