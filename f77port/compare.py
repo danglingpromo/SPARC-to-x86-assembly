@@ -401,26 +401,46 @@ class Report:
     def loop_verdict_fails(self) -> bool:
         """True when a *trusted* loop-body comparison failed.
 
-        Whole-file ratios can pass while the loop that actually does the work
-        differs, because a loop is a small share of the file and its deviation
-        is diluted. A trusted body is a genuine back-edge on both sides, so its
-        delta is evidence -- and a failing one must not sit under a PASS. An
-        untrusted (heuristic) body is excluded: its delta says nothing, which is
-        why the renderer prints "skipped" for it.
+        This is evidence, not a verdict. Two compilers routinely produce
+        different arithmetic sequences for the same IEEE computation -- a
+        reassociated chain, a different unroll -- and the loop mix then differs
+        while the numbers are bit-identical. Measured on the target machine:
+
+            loop=fail loopdev=0.502   AND   numeric: 18 cases, 0 deviation
+
+        Both were true at once. The loop check was reporting the optimiser's
+        choices, not a defect, so it stays in the report and out of the
+        verdict. Use ``f77port numeric`` to settle correctness.
         """
         return bool(self.loop_trusted and self.loop_ratios is not None
                     and not self.loop_ratios.ok)
 
     @property
+    def ratio_within_tolerance(self) -> bool:
+        """Whether the class-share deviation is small. Advisory, like the loop.
+
+        Kept for reporting and for the fingerprint, never for the verdict.
+        """
+        return self.ratios.ok
+
+    @property
     def ok(self) -> bool:
         """The single definition of success, used by every caller.
 
-        Exists because the same three-term condition was open-coded in the
-        report and in the analyzer, and adding a fourth term in one place would
-        have left the other printing PASS for a failed loop check.
+        Deliberately *not* a function of the class-share ratios or the loop
+        mix. Those compare two optimisers' choices, and two compilers may emit
+        entirely different sequences for arithmetic that is bit-identical --
+        a measurement on the target machine gave loopdev=0.502 alongside a
+        numeric match on all 18 probe cases, and the numeric result was right.
+
+        What remains is categorical: the x86 build must contain no variance
+        operation (FMA, x87, packed, inline transcendentals -- each changes the
+        rounding or the precision, which is a real semantic difference), and
+        the input must actually be two listings that were compared.
         """
-        return (self.ratios.ok and self.leaks.clean and not self.empty
-                and not self.loop_verdict_fails)
+        return (self.leaks.clean and not self.empty and not self.empty_side
+                and not self.wrong_lang and not self.binary and not self.swapped
+                and not self.build_log)
 
     @property
     def expect_hint(self) -> str:

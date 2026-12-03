@@ -597,7 +597,7 @@ def cmd_numeric(args: argparse.Namespace) -> int:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return 2
 
-    driver = num_mod.generate_driver(sig, cases=max(1, args.cases))
+    driver = num_mod.generate_driver(sig, cases=args.cases)
 
     # The driver and the reference are named from the stem, not from whatever
     # the shell's cwd happens to be. A redirect would land in the caller's
@@ -1148,9 +1148,10 @@ outputs:
     sp.add_argument("--name", metavar="ROUTINE",
                     help="routine to probe, if the file has more than one "
                          "(default: the first SUBROUTINE/FUNCTION found)")
-    sp.add_argument("--cases", type=int, default=3, metavar="N",
-                    help="number of input cases (default 3: the negative, "
-                         "zero and positive branches of a selector)")
+    sp.add_argument("--cases", type=int, default=0, metavar="N",
+                    help="number of input cases (default: enough to cover the "
+                         "cross-product of the real and integer inputs, which "
+                         "is what reaches every branch)")
     sp.add_argument("--compiler", help="Fortran compiler (default gfortran)")
     sp.add_argument("--extra", nargs="*", metavar="FLAG",
                     help="extra compiler flags")

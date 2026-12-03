@@ -45,14 +45,16 @@ _TYPE_WORDS = (_DOUBLE_TYPES + _REAL_TYPES + _INT_TYPES + _LOGICAL_TYPES
 #: Default kind per argument, used when a name tells us nothing.
 _DEFAULT_REAL = 4
 
-#: Actual argument values per inferred kind. `E` format is used for reals so the
-#: literal is unambiguous in both single and double precision contexts.
-_VALUES = {
-    "real": "1.5E0",
-    "real8": "1.5D0",
-    "int": "2",
-    "logical": ".TRUE.",
-}
+#: Integer selector values, cycled by case. The first three reach all three
+#: arms of an arithmetic IF; the last two keep a loop counter positive, which a
+#: monotone search needs in order to terminate.
+_SELECTOR_VALUES = (-1, 0, 1, 1, 2)
+
+#: Real inputs, cycled by case: below the first table node, inside the range,
+#: above the last one. Naming them rather than deriving them from an index
+#: keeps the generated driver readable, which matters because it has to be
+#: carried to a machine where nobody can debug it.
+_REAL_INPUTS = ("2.75", "0.25", "0.75", "1.25", "0.5")
 
 #: Format used to print a result at full precision. 17 significant digits is
 #: the minimum that distinguishes any two doubles, so an exact text match is an
@@ -302,33 +304,96 @@ def _array_setup(arg: Arg, label: int) -> list[str]:
 
     A monotone ramp is what a lookup routine needs: it makes the search
     converge, and equal values would make every branch depend on tie-breaking
-    rather than on the arithmetic. The values are exact in both precisions
-    (n * 0.5) so neither side introduces a representation difference before the
-    routine is even called.
+    rather than on the arithmetic.
+
+    The terms are deliberately *not* a straight line. ``i`` gives curvature, so
+    the polynomial coefficients are non-zero and the interpolation actually
+    computes something: a linear ramp makes ``C`` and ``D`` coefficient
+    differences vanish, and the whole second and third order arithmetic
+    collapses to zero without any test noticing.
 
     The DO label is unique per array: Fortran 77 forbids two DO loops sharing a
     statement label, and reusing one is a compile error.
     """
     hi = arg.upper if arg.upper.isdigit() else "3"
-    unit = "0.5D0" if arg.kind == "real8" else "0.5"
+    unit = "D0" if arg.kind == "real8" else "E0"
     conv = "DBLE" if arg.kind == "real8" else "REAL"
     return [f"      DO {label} IAR = {arg.lower}, {hi}",
-            f"        {arg.name}(IAR) = {conv}(IAR - 1) * {unit}",
+            f"        {arg.name}(IAR) = {conv}(IAR) * 0.25{unit}"
+            f" + {conv}(IAR) * {conv}(IAR) * 0.125{unit}",
             f"   {label} CONTINUE"]
 
 
 def _value_lines(arg: Arg, case: int) -> list[str]:
-    """Assigns for one probe case. ``case`` selects the branch to exercise."""
+    """Assigns for one probe case. ``case`` selects the branch to exercise.
+
+    Integer selectors get -1 / 0 / +1, because ``IF (K) a,b,c`` needs all three
+    signs to reach every branch. A non-negative sweep is offered as well (see
+    ``_selector_cases``), because a monotone search or interpolation loop can
+    loop forever or skip its work entirely when given a negative count -- the
+    three-sign sweep is right for a selector and wrong for a counter.
+    """
     if arg.kind == "logical":
         return [f"      {arg.name} = .TRUE."]
     if arg.kind == "int":
-        # A three-way selector (IF (K) a,b,c) needs negative, zero and positive.
-        return [f"      {arg.name} = {(-1, 0, 1)[case]}"]
+        pick = _SELECTOR_VALUES[case % len(_SELECTOR_VALUES)]
+        return [f"      {arg.name} = {pick}"]
     suffix = "D0" if arg.kind == "real8" else "E0"
-    # x below range, inside range, above range: the three paths a table lookup
-    # has, plus zero to catch a division.
-    vals = (f"0.25{suffix}", f"1.25{suffix}", f"9.75{suffix}")
-    return [f"      {arg.name} = {vals[case]}"]
+    val = _REAL_INPUTS[case % len(_REAL_INPUTS)]
+    return [f"      {arg.name} = {val}{suffix}"]
+
+
+def _int_value(case: int) -> str:
+    """Selector value for one case, cycling through all the signs."""
+    return str(_SELECTOR_VALUES[case % len(_SELECTOR_VALUES)])
+
+
+def _real_value(case: int, kind: str) -> str:
+    """Real input for one case, cycling below / inside / above the range."""
+    suffix = "D0" if kind == "real8" else "E0"
+    return f"{_REAL_INPUTS[case % len(_REAL_INPUTS)]}{suffix}"
+
+
+def _case_axes(sig: Signature, case: int) -> tuple[int, int]:
+    """Map a flat case number onto (real index, integer index).
+
+    Advancing every argument in lockstep means each real value is only ever
+    tried with one selector value, and a routine that branches on the selector
+    then reaches only the branches that happen to line up. Using a cross
+    product covers the combinations that matter: it is what first reached
+    IE=2 *and* IE=0 on the same routine.
+    """
+    n_real = len(_REAL_INPUTS)
+    n_int = len(_SELECTOR_VALUES)
+    return case % n_real, (case // n_real) % n_int
+
+
+def required_cases(sig: Signature) -> int:
+    """Enough cases to cover the input cross-product for this signature."""
+    return len(_REAL_INPUTS) * len(_SELECTOR_VALUES)
+
+
+def _preseed_lines(sig: Signature) -> list[str]:
+    """Give every non-array real a value before the first call.
+
+    Fortran 77 has no way to say which arguments are outputs -- there is no
+    INTENT and no interface block -- so the probe cannot seed outputs and
+    inputs separately. What it *can* do is make the first call's starting state
+    deterministic, so the routine's results do not depend on whatever happened
+    to be in those variables.
+
+    This does not solve stale outputs: a routine that rejects its input often
+    sets an error code and returns without writing its outs, leaving the
+    caller's value in place. ``compare_with_deviation`` flags that instead, by
+    noticing that a result equals the input the probe had already assigned.
+    """
+    lines: list[str] = []
+    for a in sig.args:
+        if a.is_array or a.kind not in ("real", "real8"):
+            continue
+        val = "0.0" + ("D0" if a.kind == "real8" else "E0")
+        lines.append(f"      {a.name} = {val}")
+    return lines
 
 
 def _write_lines(sig: Signature, label: str) -> list[str]:
@@ -340,10 +405,12 @@ def _write_lines(sig: Signature, label: str) -> list[str]:
     return [f"      WRITE (*, '(\" {label}\",{fmt[1:-1]})') {sig.name}"]
 
 
-def generate_driver(sig: Signature, cases: int = 3) -> str:
+def generate_driver(sig: Signature, cases: int = 0) -> str:
     """Emit a Fortran 77 main program that calls ``sig`` and prints results."""
     name = sig.name
     call_args = ", ".join(a.name for a in sig.args)
+    if cases <= 0:
+        cases = required_cases(sig)
 
     out: list[str] = [
         "*     Generated by f77port numeric -- do not edit.",
@@ -378,14 +445,22 @@ def generate_driver(sig: Signature, cases: int = 3) -> str:
     sizes = {a.extent_name.upper(): a.upper
              for a in sig.args if a.is_array and a.extent_name}
 
+    out.extend(_preseed_lines(sig))
+    out.append("")
+
     for case in range(cases):
+        i_real, i_int = _case_axes(sig, case)
         for a in sig.args:
             if a.is_array:
                 continue
             if a.kind == "int" and a.name.upper() in sizes:
                 out.append(f"      {a.name} = {sizes[a.name.upper()]}")
+            elif a.kind == "int":
+                out.append(f"      {a.name} = {_int_value(i_int)}")
+            elif a.kind == "logical":
+                out.append(f"      {a.name} = .TRUE.")
             else:
-                out.extend(_value_lines(a, case))
+                out.append(f"      {a.name} = {_real_value(i_real, a.kind)}")
         if sig.result != "subroutine":
             out.append(f"      {name} = 0.0" if sig.result in ("real", "real8")
                        else f"      {name} = 0")

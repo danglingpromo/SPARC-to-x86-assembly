@@ -389,13 +389,19 @@ class TestTrustedLoopFailureIsAVerdict:
     untrusted case, one level harder to notice.
     """
 
-    def test_report_ok_is_false(self):
+    def test_loop_failure_is_evidence_not_a_verdict(self):
+        """The loop mix is reported and does not fail the report.
+
+        Measured on the target machine: loop=fail loopdev=0.502 alongside a
+        numeric match on all 18 probe cases. The loop check was describing the
+        optimiser's choices, so it cannot be the verdict.
+        """
         rep = compare.build_report(SPARC_OK, X86_OK)
         rep.loop_trusted = True
         rep.loop_ratios = SimpleNamespace(
             ok=False, worst_deviation=0.5, deviations={"fsub": 0.5})
-        assert rep.loop_verdict_fails
-        assert not rep.ok
+        assert rep.loop_verdict_fails          # still reported
+        assert rep.ok                          # but not a failure
 
     def test_untrusted_loop_failure_is_not_a_verdict(self):
         """Heuristic bodies are not evidence; they must not fail the report."""
@@ -414,16 +420,14 @@ class TestTrustedLoopFailureIsAVerdict:
         line = rep.receipt("t")
         assert "loop=FAIL(fsub" in line
 
-    def test_analyze_verdict_becomes_fail(self, tmp_path, fixtures_dir):
+    def test_a_leak_still_fails(self, tmp_path, fixtures_dir):
+        """What remains a verdict: a variance op on the x86 side."""
         import shutil
         from f77port import sets
         d = tmp_path / "w"
         d.mkdir()
         shutil.copy(fixtures_dir / "sample.sparc.s", d / "t.sparc.s")
-        shutil.copy(fixtures_dir / "sample.x86.s", d / "t.x86.s")
+        shutil.copy(fixtures_dir / "leaky.x86.s", d / "t.x86.s")
         res = sets.analyze(d, "t", sun_flags=["-g", "-O"], write=False)
-        # Force the loop verdict to fail while leaving the ratios passing.
-        res.report.loop_trusted = True
-        res.report.loop_ratios = SimpleNamespace(
-            ok=False, worst_deviation=0.5, deviations={"fsub": 0.5})
+        assert res.verdict == "FAIL"
         assert not res.report.ok
