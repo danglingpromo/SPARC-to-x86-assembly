@@ -155,3 +155,23 @@ def test_verbose_sets_the_attribute_when_absent(monkeypatch):
     monkeypatch.setattr(cli, "build_parser", lambda: P())
     assert cli.main(["--x"]) == 0
     assert seen["v"] is False
+
+def test_sparc_reference_source_is_not_compiled(lib_src, run_cli, fixtures_dir):
+    """NAME.sparc.f is the same program as NAME.f; compiling both duplicates
+    every symbol and the linker refuses the archive."""
+    import shutil
+    shutil.copy(fixtures_dir / "sample.sparc.s", lib_src / "addone.sparc.s")
+    (lib_src / "addone.sparc.f").write_text(SIMPLE)
+    code, out, err = run_cli(["build-lib", str(lib_src), SUN,
+                              "--name", "demo"])
+    assert code == 0, err
+    assert "addone.sparc.f" not in out
+
+
+def test_a_verified_asm_is_used_for_its_own_stem(lib_src, run_cli):
+    """The staged .f77port.s wins over recompiling the Fortran."""
+    (lib_src / "addone.f77port.s").write_text(
+        "\t.text\n\t.globl\taddone_\naddone_:\n\tret\n")
+    code, out, err = run_cli(["build-lib", str(lib_src), SUN, "--name", "demo"])
+    assert code == 0, err
+    assert "verified: addone" in out
