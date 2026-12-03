@@ -49,6 +49,46 @@ class TestOpClass(unittest.TestCase):
         self.assertIs(opclass.classify(X86, "call", ["exp@PLT"]), OpClass.TRANSC_CALL)
         self.assertIs(opclass.classify(X86, "call", ["printf@PLT"]), OpClass.CALL)
 
+    def test_x86_abs_neg_mask_symmetry(self):
+        """ABS/NEG must land in the same class on both machines.
+
+        SPARC has real fabs*/fneg* instructions. x86 SSE does not: gcc masks
+        the sign bit with andps/xorps against a .rodata constant. Classifying
+        the x86 form as INT made every ABS in the source show up as a
+        one-sided 'only=fabs' failure. The masks are loaded, not immediate,
+        so the mnemonic is the only usable signal.
+        """
+        self.assertIs(opclass.classify(X86, "andps", ["%xmm1", "%xmm0"]),
+                      OpClass.FABS)
+        self.assertIs(opclass.classify(X86, "andpd", [".LC0(%rip)", "%xmm0"]),
+                      OpClass.FABS)
+        self.assertIs(opclass.classify(X86, "xorps", ["%xmm1", "%xmm0"]),
+                      OpClass.FNEG)
+        self.assertIs(opclass.classify(X86, "xorpd", [".LC0(%rip)", "%xmm0"]),
+                      OpClass.FNEG)
+
+    def test_abs_neg_classes_are_counted(self):
+        """Both sides must agree these are rounding-irrelevant but FP."""
+        for cls in (OpClass.FABS, OpClass.FNEG):
+            self.assertIn(cls, opclass.FP_CLASSES)
+            self.assertNotIn(cls, opclass.VARIANCE_CLASSES)
+
+    def test_pxor_zeroing_is_not_abs(self):
+        """pxor is the canonical zero idiom and must stay out of the FP count."""
+        self.assertIs(opclass.classify(X86, "pxor", ["%xmm0", "%xmm0"]),
+                      OpClass.INT)
+
+    def test_sparc_fsqrtd_and_fsmuld_are_fp(self):
+        """A wrong comment once removed these from the table entirely.
+
+        'fsqrtd does not exist' was false: FPop1 has both. Their absence made
+        every double SQRT and every single*single->double product classify as
+        INT, hiding real FP work on the SPARC side.
+        """
+        self.assertIs(opclass.classify(SPARC, "fsqrtd", []), OpClass.FSQRT)
+        self.assertIs(opclass.classify(SPARC, "fsmuld", []), OpClass.FMUL)
+        self.assertIs(opclass.classify(SPARC, "fdtoq", []), OpClass.FCVT)
+
 
 class TestFmaExpansion(unittest.TestCase):
     def test_213_expansion(self):

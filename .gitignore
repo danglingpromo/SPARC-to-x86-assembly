@@ -9,3 +9,8 @@ dist/
 *.x86.s
 !tests/fixtures/*.x86.s
 .f77port.json
+
+# Real Sun f77 sources supplied for parser/classifier work. Not part of the
+# shipped fixtures -- ignored until they are reviewed and made self-contained.
+tests/fixtures/date_sub.f
+tests/fixtures/trouble_sub.f
