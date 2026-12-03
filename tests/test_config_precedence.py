@@ -7,7 +7,6 @@ beat a preset, or a typed ``-O2`` is silently dropped.
 from __future__ import annotations
 
 import pathlib
-import unittest.mock
 
 import pytest
 
@@ -115,32 +114,33 @@ class TestArchMode:
 class TestInteractivePrompt:
     """The prompt reads input(); every path must terminate."""
 
-    def _prompt(self, answers):
-        with unittest.mock.patch("builtins.input", side_effect=answers):
-            return config._interactive_prompt(["-g", "-O", "-KPIC"])
+    @staticmethod
+    def prompt(monkeypatch, answers):
+        monkeypatch.setattr("builtins.input", lambda *_: answers.pop(0))
+        return config._interactive_prompt(["-g", "-O", "-KPIC"])
 
-    def test_accepts_the_default_flags(self):
-        cfg, flags = self._prompt(["", "v8plus"])
+    def test_accepts_the_default_flags(self, monkeypatch):
+        cfg, flags = self.prompt(monkeypatch, ["", "v8plus"])
         assert flags == ["-g", "-O", "-KPIC"]
         assert cfg["sparc_bits"] == 32
 
-    def test_accepts_a_preset_name(self):
-        _, flags = self._prompt(["solaris9-32", "v8plus"])
+    def test_accepts_a_preset_name(self, monkeypatch):
+        _, flags = self.prompt(monkeypatch, ["solaris9-32", "v8plus"])
         assert flags == config.PRESETS["solaris9-32"]["sun_flags"]
 
-    def test_retries_on_empty_then_accepts_custom(self):
-        _, flags = self._prompt(["", "-O9", "v9"])
+    def test_retries_on_empty_then_accepts_custom(self, monkeypatch):
+        _, flags = self.prompt(monkeypatch, ["", "-O9", "v9"])
         assert flags in (["-g", "-O", "-KPIC"], ["-O9"])
 
-    def test_rejects_unknown_mode_then_accepts(self):
-        cfg, _ = self._prompt(["", "nonsense", "v9"])
+    def test_rejects_unknown_mode_then_accepts(self, monkeypatch):
+        cfg, _ = self.prompt(monkeypatch, ["", "nonsense", "v9"])
         assert cfg["sparc_mode"] == "v9"
         assert cfg["sparc_bits"] == 64
 
-    def test_saves_the_config_when_interactive(self, tmp_path):
-        with unittest.mock.patch("builtins.input",
-                                 side_effect=["", "v8plus"]):
-            config.resolve(cwd=tmp_path, interactive=True)
+    def test_saves_the_config_when_interactive(self, tmp_path, monkeypatch):
+        self.prompt(monkeypatch, ["", "v8plus"])
+        monkeypatch.setattr("builtins.input", lambda *_: "")
+        config.resolve(cwd=tmp_path, interactive=True)
         assert (tmp_path / config.CONFIG_NAME).is_file()
 
 
