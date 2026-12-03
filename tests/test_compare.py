@@ -8,6 +8,7 @@ a style preference.
 from __future__ import annotations
 
 import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -373,3 +374,56 @@ class TestWrongFileDiagnosis:
         assert (rep.empty_side, rep.swapped, rep.wrong_lang, rep.binary) \
             == ("", "", "", "")
         assert "dev=" in rep.receipt("t")
+
+class TestTrustedLoopFailureIsAVerdict:
+    """A trusted loop check that fails must not sit under a PASS.
+
+    Seen in practice, from the target machine:
+
+        verdict=PASS ... dev=0.098(fsub) unf=0.87 loop=fail loopdev=0.502
+
+    The whole-file ratio passed because a loop is a small share of the file and
+    its deviation got diluted. But the loop is the part that does the work, and
+    a trusted body is a genuine back-edge on both sides -- so its delta is
+    evidence. Printing PASS there is the same self-contradiction as the
+    untrusted case, one level harder to notice.
+    """
+
+    def test_report_ok_is_false(self):
+        rep = compare.build_report(SPARC_OK, X86_OK)
+        rep.loop_trusted = True
+        rep.loop_ratios = SimpleNamespace(
+            ok=False, worst_deviation=0.5, deviations={"fsub": 0.5})
+        assert rep.loop_verdict_fails
+        assert not rep.ok
+
+    def test_untrusted_loop_failure_is_not_a_verdict(self):
+        """Heuristic bodies are not evidence; they must not fail the report."""
+        rep = compare.build_report(SPARC_OK, X86_OK)
+        rep.loop_trusted = False
+        rep.loop_ratios = SimpleNamespace(
+            ok=False, worst_deviation=0.5, deviations={"fsub": 0.5})
+        assert not rep.loop_verdict_fails
+        assert rep.ok
+
+    def test_receipt_names_the_class(self):
+        rep = compare.build_report(SPARC_OK, X86_OK)
+        rep.loop_trusted = True
+        rep.loop_ratios = SimpleNamespace(
+            ok=False, worst_deviation=0.502, deviations={"fsub": 0.502})
+        line = rep.receipt("t")
+        assert "loop=FAIL(fsub" in line
+
+    def test_analyze_verdict_becomes_fail(self, tmp_path, fixtures_dir):
+        import shutil
+        from f77port import sets
+        d = tmp_path / "w"
+        d.mkdir()
+        shutil.copy(fixtures_dir / "sample.sparc.s", d / "t.sparc.s")
+        shutil.copy(fixtures_dir / "sample.x86.s", d / "t.x86.s")
+        res = sets.analyze(d, "t", sun_flags=["-g", "-O"], write=False)
+        # Force the loop verdict to fail while leaving the ratios passing.
+        res.report.loop_trusted = True
+        res.report.loop_ratios = SimpleNamespace(
+            ok=False, worst_deviation=0.5, deviations={"fsub": 0.5})
+        assert not res.report.ok

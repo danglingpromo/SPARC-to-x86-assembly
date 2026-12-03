@@ -42,7 +42,7 @@ def make_report(sparc=None, x86=None, *, ok=True, worst=0.0, deviations=None,
         only_in_sparc=list(only_in_sparc), only_in_x86=list(only_in_x86),
         sparc_total=sum(sparc.values()), x86_total=sum(x86.values()),
     )
-    return SimpleNamespace(
+    ns = SimpleNamespace(
         ratios=ratios,
         leaks=SimpleNamespace(leaks=dict(leaks or {}),
                               clean=not leaks),
@@ -50,6 +50,12 @@ def make_report(sparc=None, x86=None, *, ok=True, worst=0.0, deviations=None,
         swapped=swapped, wrong_lang=wrong_lang, binary=binary, no_fp=no_fp,
         loop_ratios=loop, loop_trusted=loop_trusted, first_token=first_token,
     )
+    # Bind the *real* properties rather than restating their formulas. A
+    # stand-in that re-derives "ok" would keep passing after the definition
+    # changed, which is the drift those properties exist to prevent.
+    ns.loop_verdict_fails = compare.Report.loop_verdict_fails.fget(ns)
+    ns.ok = compare.Report.ok.fget(ns)
+    return ns
 
 
 @pytest.fixture

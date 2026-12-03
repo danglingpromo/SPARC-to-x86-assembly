@@ -202,6 +202,16 @@ def _verdict(report: compare.Report) -> tuple[str, list[str], list[str]]:
             worst = max(report.ratios.deviations.items(), key=lambda kv: kv[1])
             problems.append(f"class {worst[0]} share differs by {worst[1]:.3f}")
 
+    # A trusted loop body is a genuine back-edge on both sides, so a failing
+    # delta there is evidence even when the whole-file ratio passes -- the loop
+    # is a small share of the file and its deviation gets diluted.
+    if report.loop_verdict_fails:
+        lr = report.loop_ratios
+        worst = max(lr.deviations.items(), key=lambda kv: kv[1])
+        problems.append(
+            f"the loop body differs: class {worst[0]} share differs by "
+            f"{worst[1]:.3f} inside the loop, which the whole-file ratio hides")
+
     if report.sparc_loop is None:
         notes.append("no loop body found in the SPARC listing "
                      "(straight-line code; whole-file ratios used)")
@@ -403,8 +413,11 @@ def analyze(directory: pathlib.Path | str,
     # checked against anything, next to a non-zero exit code. That is the worst
     # combination -- the artifact exists and it is easy to pick it up and ignore
     # the code.
-    res.verdict = "PASS" if (res.report.ratios.ok and res.report.leaks.clean
-                             and not res.report.empty) else "FAIL"
+    #
+    # One definition of success lives on the Report, so this cannot drift from
+    # what the CLI prints: a trusted loop-body check that fails is a FAIL even
+    # when the whole-file ratios pass.
+    res.verdict = "PASS" if res.report.ok else "FAIL"
     if res.verdict != "PASS":
         if res.report.empty:
             res.problems.append(
@@ -422,6 +435,13 @@ def analyze(directory: pathlib.Path | str,
                         key=lambda kv: kv[1])
             res.problems.append(
                 f"class {worst[0]} share differs by {worst[1]:.3f}")
+        if res.report.loop_verdict_fails:
+            lr = res.report.loop_ratios
+            worst = max(lr.deviations.items(), key=lambda kv: kv[1])
+            res.problems.append(
+                f"the loop body differs: class {worst[0]} share differs by "
+                f"{worst[1]:.3f} inside the loop, which the whole-file ratio "
+                f"hides")
         return res
 
     if write:

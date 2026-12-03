@@ -398,6 +398,31 @@ class Report:
     no_fp: bool = False
 
     @property
+    def loop_verdict_fails(self) -> bool:
+        """True when a *trusted* loop-body comparison failed.
+
+        Whole-file ratios can pass while the loop that actually does the work
+        differs, because a loop is a small share of the file and its deviation
+        is diluted. A trusted body is a genuine back-edge on both sides, so its
+        delta is evidence -- and a failing one must not sit under a PASS. An
+        untrusted (heuristic) body is excluded: its delta says nothing, which is
+        why the renderer prints "skipped" for it.
+        """
+        return bool(self.loop_trusted and self.loop_ratios is not None
+                    and not self.loop_ratios.ok)
+
+    @property
+    def ok(self) -> bool:
+        """The single definition of success, used by every caller.
+
+        Exists because the same three-term condition was open-coded in the
+        report and in the analyzer, and adding a fourth term in one place would
+        have left the other printing PASS for a failed loop check.
+        """
+        return (self.ratios.ok and self.leaks.clean and not self.empty
+                and not self.loop_verdict_fails)
+
+    @property
     def expect_hint(self) -> str:
         """What the unparsed side should have been, phrased for a receipt."""
         if self.empty_side == "sparc":
@@ -500,8 +525,18 @@ class Report:
         parts.append(f"sp={self.sparc_hist.total_fp}")
         parts.append(f"x86={self.x86_hist.total_fp}")
         parts.append(f"unf={self.ratios.unroll_factor:.2f}")
-        parts.append("loop=" + (f"{self.loop_ratios.worst_deviation:.2f}"
-                                if self.loop_ratios else "-"))
+        if self.loop_ratios is None:
+            parts.append("loop=-")
+        elif self.loop_verdict_fails:
+            # Distinguish "the loop disagrees" from a bare magnitude: this is
+            # the case where the whole-file ratio passes and the loop does not,
+            # which is the finding a reader most needs to notice.
+            worst = max(self.loop_ratios.deviations.items(),
+                        key=lambda kv: kv[1])
+            parts.append(f"loop=FAIL({worst[0]} "
+                         f"{self.loop_ratios.worst_deviation:.2f})")
+        else:
+            parts.append(f"loop={self.loop_ratios.worst_deviation:.2f}")
         return " ".join(parts)
 
     def render(self) -> str:
