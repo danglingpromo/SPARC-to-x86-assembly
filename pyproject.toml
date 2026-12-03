@@ -32,9 +32,10 @@ markers = [
 [tool.setuptools]
 packages = ["f77port"]
 
-# Nothing here needs a third-party package at runtime, and nothing needs pytest
-# either -- the suite is stdlib unittest. That is deliberate: the tool has to run
-# on a locked-down target machine with no PyPI access. uv is used only to pin the
+# Nothing here needs a third-party package at runtime, and the runtime install
+# excludes pytest too -- it lives in the non-default `dev` dependency group, so
+# `uv run f77port` never pulls it in. That is deliberate: the tool has to run on
+# a locked-down target machine with no PyPI access. uv is used only to pin the
 # interpreter and keep the environment isolated from whatever python is on PATH.
 [tool.uv]
 # Keep the environment self-contained; never fall back to a system interpreter.

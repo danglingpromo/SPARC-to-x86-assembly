@@ -1,10 +1,10 @@
 """The CLI must never block waiting for terminal input.
 
-There used to be a whole-suite timing test here that re-ran ``unittest
-discover`` in a subprocess. Do not bring it back: it recursed (the inner run
-collected this file too), so the suite never terminated and ate CPU until
-killed. A suite that hangs is worse than one that is slow. Timing is checked
-out-of-band instead, with ``time`` around a normal run.
+There used to be a whole-suite timing test here that re-ran test discovery in a
+subprocess. Do not bring it back: it recursed (the inner run collected this file
+too), so the suite never terminated and ate CPU until killed. A suite that hangs
+is worse than one that is slow. Timing is checked out-of-band instead, with
+``time`` around a normal run.
 """
 
 from __future__ import annotations
