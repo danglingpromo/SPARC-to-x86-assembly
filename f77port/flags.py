@@ -75,6 +75,7 @@ AUDIT_FLAGS = [
 
 #: Optimisation-level mapping: Sun -O/-xO<n> -> gfortran -O<n>.
 _OPT_LEVELS = {
+    "-O0": "-O0",
     "-O": "-O1", "-O1": "-O1", "-O2": "-O2", "-O3": "-O3", "-O4": "-O3", "-O5": "-O3",
     "-xO1": "-O1", "-xO2": "-O2", "-xO3": "-O3",
     "-xO4": "-O3", "-xO5": "-O3",
@@ -153,14 +154,6 @@ def translate(sun_flags: list[str], audit: bool = True) -> FlagTranslation:
         if tok in ("-pic", "-PIC", "-KPIC", "-Kpic"):
             flags.append("-fPIC")
             continue
-        # gfortran spellings. These are what the tool's own output tells the
-        # user to pass, and what anyone hand-editing a Makefile writes, so
-        # dropping them as "unrecognised" silently produced a non-PIC object
-        # from a PIC build -- the exact class of quiet mismatch this tool
-        # exists to catch.
-        if tok in ("-fPIC", "-fpic"):
-            flags.append("-fPIC")
-            continue
         if tok == "-openmp" or tok == "-xopenmp":
             flags.append("-fopenmp")
             continue
@@ -237,7 +230,16 @@ def translate(sun_flags: list[str], audit: bool = True) -> FlagTranslation:
             continue
 
         if tok.startswith("-"):
-            res.warnings.append(f"unrecognised flag {tok!r}: dropped")
+            # An unsupported flag is an error, not a warning. Dropping it
+            # quietly produced a build that differed from the SPARC reference
+            # in a way the tool then reported as a numerics problem -- the
+            # wrong diagnosis, and one the user could not act on. Refusing
+            # here means the flag list is either translated or rejected, and
+            # the caller never gets an object built from flags it did not ask
+            # for.
+            res.errors.append(
+                f"unsupported flag {tok!r}: no gfortran equivalent "
+                f"(add a mapping in f77port/flags.py)")
             continue
         # bare token: treat as a linker object / library name, pass through
         flags.append(tok)

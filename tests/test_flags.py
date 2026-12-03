@@ -39,19 +39,27 @@ def test_solaris9_xarch_sets_sparc_mode():
 
 
 @pytest.mark.parametrize("spelling", [
-    "-pic", "-PIC", "-KPIC", "-Kpic", "-fPIC", "-fpic",
+    "-pic", "-PIC", "-KPIC", "-Kpic",
 ])
-def test_every_pic_spelling_reaches_the_x86_build(spelling):
-    """-fPIC/-fpic are gfortran syntax and must not be dropped.
-
-    They are what the tool's own output tells the user to pass, and what a
-    hand-edited Makefile contains. Dropping them as "unrecognised" produced a
-    non-PIC object from a PIC build -- a silent mismatch in a tool whose job is
-    to catch exactly that.
-    """
+def test_every_sun_pic_spelling_reaches_the_x86_build(spelling):
+    """The Sun PIC spellings map to -fPIC."""
     tr = translate(["-g", "-O", spelling, "-DSYSV"])
     assert "-fPIC" in tr.gfortran_flags
     assert not warns_about(tr, "unrecognised")
+    assert tr.errors == []
+
+
+@pytest.mark.parametrize("spelling", ["-fPIC", "-fpic"])
+def test_gfortran_pic_spelling_is_rejected(spelling):
+    """-fPIC/-fpic are gfortran syntax, not Sun f77 syntax.
+
+    They are not in the Sun flag vocabulary, so accepting them would mean the
+    tool silently honoured a flag the reference build never saw. An unsupported
+    flag is an error: the caller must know the translation did not cover it.
+    """
+    tr = translate(["-g", "-O", spelling, "-DSYSV"])
+    assert "-fPIC" not in tr.gfortran_flags
+    assert any(spelling in e for e in tr.errors)
 
 
 @pytest.mark.parametrize("isa,expect", [
@@ -153,3 +161,4 @@ def test_passthrough_arg_forms_kept():
     assert "FOO=1" in joined_flags
     assert "BAR" in joined_flags
     assert not warns_about(tr, "unrecognised")
+    assert tr.errors == []

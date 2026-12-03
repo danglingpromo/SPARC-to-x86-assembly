@@ -392,6 +392,14 @@ def analyze(directory: pathlib.Path | str,
                 f"  Provide the x86 assembly, or the Fortran source so it can be "
                 f"compiled here.")
         tr = flags_mod.translate(sun_flags or ["-g", "-O", "-KPIC", "-DSYSV"])
+        # An unsupported flag is fatal here, not a note. Compiling anyway would
+        # build the x86 side from a flag list the SPARC reference never saw,
+        # and the resulting difference would surface as a numerics problem --
+        # a diagnosis pointing at the arithmetic when the cause is the flags.
+        if tr.errors:
+            res.verdict = "FAIL"
+            res.problems.extend(tr.errors)
+            return res
         x86_asm = files.directory / f"{name}.x86.s"
         _compile_to_asm(files.x86_source, x86_asm, compiler,
                         tr.gfortran_flags, extra)
@@ -595,12 +603,14 @@ def render(res: AnalysisResult) -> str:
 
     out.append(f"VERDICT: {res.verdict}")
     if res.ok:
-        out.append("  operation mix matches the SPARC reference and the normalized")
-        out.append("  assembly passed verification. This is the closest match the")
-        out.append("  arithmetic allows: + - * / SQRT should agree to the bit, and")
-        out.append("  transcendental (libm) calls may differ by a few ulp, since")
-        out.append("  those are library calls this tool does not rewrite.")
+        out.append("  operation mix matches the SPARC reference and the "
+                   "normalized")
+        out.append("  assembly passed verification. + - * / SQRT agree to the "
+                   "bit;")
+        out.append("  transcendental (libm) calls may differ by a few ulp.")
     else:
-        out.append("  do not splice the object yet -- the problems above are not")
-        out.append("  rounding noise: the two builds are not doing the same work.")
+        out.append("  do not splice the object yet -- the problems above are "
+                   "not")
+        out.append("  rounding noise: the two builds are not doing the same "
+                   "work.")
     return "\n".join(out)
