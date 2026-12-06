@@ -82,6 +82,146 @@ _OPT_LEVELS = {
 }
 
 
+@dataclass(frozen=True)
+class _Rule:
+    """One declarative translation rule.
+
+    A rule either *maps* (emits gfortran flags), *warns* (records a note and
+    drops), or *errors* (records a problem and drops). Matching order is the
+    order of :data:`RULES`; the first rule whose predicate accepts the token
+    wins. Adding support for a new Sun flag is one entry here -- no control
+    flow to thread through a hundred-line if/elif chain.
+    """
+
+    name: str
+    match: object  # callable(token, base, val) -> bool
+    emit: tuple[str, ...] = ()
+    warn: str = ""
+    error: str = ""
+    #: Set for rules that record the SPARC ISA instead of dropping it.
+    isa: bool = False
+
+
+def _exact(*toks: str):
+    toks = frozenset(toks)
+    return lambda tok, base, val: tok in toks
+
+
+def _base_is(*bases: str):
+    bases = frozenset(bases)
+    return lambda tok, base, val: base in bases
+
+
+def _base_eq_base(base: str, val: str):
+    return lambda tok, base, val: base == base and val == val
+
+
+def _prefix(*prefixes: str):
+    return lambda tok, base, val: tok.startswith(prefixes)
+
+
+def _in_sun_libs(tok: str, base: str, val: str) -> bool:
+    return tok in SUN_LIBS
+
+
+#: Declarative rule table, evaluated in order. Exact-token and base-match
+#: rules come first so that e.g. ``-xarch=v9`` is handled by the ISA rule
+#: rather than falling through to the generic "unsupported" error.
+RULES: tuple[_Rule, ...] = (
+    # -- numeric type mappings ------------------------------------------------
+    _Rule("-r8 / -xtypemap=real:64",
+          lambda t, b, v: b == "-r8" or t == "-xtypemap=real:64",
+          emit=("-fdefault-real-8",),
+          warn="-r8/-xtypemap=real:64: '-fdefault-real-8' changes ALL default "
+               "REAL to 8 bytes; verify no code depends on 4-byte REAL"),
+    _Rule("-i8 / -xtypemap=integer:64",
+          lambda t, b, v: b == "-i8" or t == "-xtypemap=integer:64",
+          emit=("-fdefault-integer-8",),
+          warn="-i8: '-fdefault-integer-8' changes ALL default INTEGER to "
+               "8 bytes"),
+    _Rule("-dbl / -xtypemap=real:64,double:64",
+          _exact("-dbl", "-xtypemap=real:64,double:64"),
+          emit=("-fdefault-real-8", "-fdefault-double-8")),
+
+    # -- checks, traps, PIC, threading ----------------------------------------
+    _Rule("-C", _exact("-C"), emit=("-fcheck=all",)),
+    _Rule("-fnonstd / -ftrap",
+          lambda t, b, v: t == "-fnonstd" or b == "-ftrap",
+          emit=("-ffpe-trap=invalid,zero,overflow",)),
+    _Rule("PIC", _exact("-pic", "-PIC", "-KPIC", "-Kpic"), emit=("-fPIC",)),
+    _Rule("OpenMP", _exact("-openmp", "-xopenmp"), emit=("-fopenmp",)),
+    _Rule("-free / -freeform", _exact("-free", "-freeform"),
+          emit=("-ffree-form",)),
+    _Rule("-u", _exact("-u"), emit=("-fimplicit-none",)),
+    _Rule("threading", _exact("-p", "-pthread", "-mt"), emit=("-pthread",)),
+    _Rule("-xcheck*", lambda t, b, v: t.startswith("-xcheck"),
+          emit=("-fcheck=all",)),
+
+    # -- dropped without complaint (Sun defaults or no-ops) -------------------
+    _Rule("static locals", _exact("-static", "-save", "-automatic")),
+    _Rule("-libmil", _exact("-libmil")),
+
+    # -- known-unreproducible constructs: warn --------------------------------
+    _Rule("-fast", _exact("-fast"),
+          warn="-fast implies non-IEEE (reassociation, fast-math); SPARC "
+               "reference did NOT use it -> we do not emit -ffast-math"),
+    _Rule("SPARC-only optimisers",
+          _exact("-xlibmil", "-xlibmieee", "-fns", "-misalign", "-dalign",
+                 "-xvector", "-xipo", "-xia", "-xinterval"),
+          warn="{tok}: no gfortran equivalent; ignored (SPARC-only)"),
+
+    # -- SPARC ISA / machine selectors ----------------------------------------
+    # These take "=value", so they match on the base. -xarch=v9 is what makes
+    # Solaris 9 emit 64-bit UltraSPARC code; it is the only trustworthy
+    # statement of the reference's word size.
+    _Rule("-xarch", _base_is("-xarch"), warn="{base}={val}: SPARC ISA "
+          "selector; dropped (recorded sparc_mode={mode})", isa=True),
+    _Rule("other machine selectors",
+          _base_is("-xtarget", "-xchip", "-xcache", "-xregs", "-xtune"),
+          warn="{base}={val}: SPARC machine selector; dropped (no x86 "
+               "equivalent)"),
+    _Rule("-xprofile", _base_is("-xprofile"),
+          warn="{base}{eqval}: Sun PGO profiles; dropped (use "
+               "-fprofile-generate/-fprofile-use)"),
+
+    # -- Sun-only runtime libraries (before the generic -l passthrough) -------
+    _Rule("Sun-only libraries", _in_sun_libs,
+          warn="{tok}: Sun-only library; dropped (see docs/MANUAL.md §5.2)"),
+
+    # -- passthrough -----------------------------------------------------------
+    _Rule("arg passthrough", _base_is("-I", "-L", "-l", "-D", "-U", "-R", "-o"),
+          emit=("{tok}",)),
+    _Rule("include/define prefix", _prefix("-I", "-D", "-U"), emit=("{tok}",)),
+    _Rule("library prefix", _prefix("-l", "-L"), emit=("{tok}",)),
+)
+
+
+def _match_rule(tok: str, base: str, val: str) -> _Rule | None:
+    """First rule in :data:`RULES` whose predicate accepts this token."""
+    for rule in RULES:
+        if rule.match(tok, base, val):  # type: ignore[operator]
+            return rule
+    return None
+
+
+def _record_isa(res: FlagTranslation, base: str, val: str) -> None:
+    """Handle an ``-xarch=`` token: record the ISA, warn, and drop it."""
+    if val:
+        mode = ARCH_MODES.get(val.lower())
+        if mode is not None:
+            res.sparc_mode = mode
+            res.warnings.append(
+                f"{base}={val}: SPARC ISA selector; dropped "
+                f"(recorded sparc_mode={mode})")
+        else:
+            res.warnings.append(
+                f"{base}={val}: unknown SPARC ISA; dropped "
+                f"(set sparc_mode yourself)")
+    else:
+        res.warnings.append(
+            f"{base}: SPARC machine selector; dropped (no x86 equivalent)")
+
+
 @dataclass
 class FlagTranslation:
     """Result of translating a Sun f77 flag list."""
@@ -112,8 +252,7 @@ def translate(sun_flags: list[str], audit: bool = True) -> FlagTranslation:
     flags: list[str] = []
     seen_opt = False
     chosen_opt = ""
-    it = iter(sun_flags)
-    for tok in it:
+    for tok in sun_flags:
         # Split "--flag=value" forms.
         base, _, val = tok.partition("=")
 
@@ -129,104 +268,21 @@ def translate(sun_flags: list[str], audit: bool = True) -> FlagTranslation:
             chosen_opt = _OPT_LEVELS[tok]
             continue  # applied below
 
-        # --- explicit numeric mappings -------------------------------------
-        if base in ("-r8",) or tok == "-xtypemap=real:64":
-            flags.append("-fdefault-real-8")
-            res.warnings.append(
-                "-r8/-xtypemap=real:64: '-fdefault-real-8' changes ALL default REAL "
-                "to 8 bytes; verify no code depends on 4-byte REAL")
-            continue
-        if base in ("-i8",) or tok == "-xtypemap=integer:64":
-            flags.append("-fdefault-integer-8")
-            res.warnings.append(
-                "-i8: '-fdefault-integer-8' changes ALL default INTEGER to 8 bytes")
-            continue
-        if tok == "-dbl" or tok == "-xtypemap=real:64,double:64":
-            flags.extend(["-fdefault-real-8", "-fdefault-double-8"])
-            continue
-
-        if tok in ("-C",):
-            flags.append("-fcheck=all")
-            continue
-        if tok == "-fnonstd" or base == "-ftrap":
-            flags.append("-ffpe-trap=invalid,zero,overflow")
-            continue
-        if tok in ("-pic", "-PIC", "-KPIC", "-Kpic"):
-            flags.append("-fPIC")
-            continue
-        if tok == "-openmp" or tok == "-xopenmp":
-            flags.append("-fopenmp")
-            continue
-        if tok in ("-static", "-save", "-automatic"):
-            # Sun defaults to static locals; -fno-automatic in AUDIT matches.
-            continue
-        if tok == "-free" or tok == "-freeform":
-            flags.append("-ffree-form")
-            continue
-        if tok == "-u":
-            flags.append("-fimplicit-none")
-            continue
-        if tok in ("-p", "-pthread", "-mt"):
-            flags.append("-pthread")
-            continue
-
-        # --- known-unreproducible construct warnings -----------------------
-        if tok in ("-fast",):
-            res.warnings.append(
-                "-fast implies non-IEEE (reassociation, fast-math); SPARC reference "
-                "did NOT use it -> we do not emit -ffast-math")
-            continue
-        if tok in ("-xlibmil", "-xlibmieee", "-fns", "-misalign", "-dalign",
-                   "-xvector", "-xipo", "-xia", "-xinterval"):
-            res.warnings.append(f"{tok}: no gfortran equivalent; ignored (SPARC-only)")
-            continue
-        # SPARC ISA / machine selectors: these take "=value", so match on base.
-        # -xarch=v9 is what makes Solaris 9 emit 64-bit UltraSPARC code; it is
-        # the only trustworthy statement of the reference's word size.
-        if base in ARCH_FLAGS:
-            if base == "-xarch" and val:
-                mode = ARCH_MODES.get(val.lower())
-                if mode is not None:
-                    res.sparc_mode = mode
-                    res.warnings.append(
-                        f"{base}={val}: SPARC ISA selector; dropped "
-                        f"(recorded sparc_mode={mode})")
-                else:
-                    res.warnings.append(
-                        f"{base}={val}: unknown SPARC ISA; dropped "
-                        f"(set sparc_mode yourself)")
-            elif val:
-                res.warnings.append(
-                    f"{base}={val}: SPARC machine selector; dropped (no x86 "
-                    f"equivalent)")
-            else:
-                res.warnings.append(
-                    f"{base}: SPARC machine selector; dropped (no x86 equivalent)")
-            continue
-        if base == "-xprofile":
-            res.warnings.append(
-                f"{base}{'=' + val if val else ''}: Sun PGO profiles; dropped "
-                f"(use -fprofile-generate/-fprofile-use)")
-            continue
-        if tok.startswith("-xcheck"):
-            flags.append("-fcheck=all")
-            continue
-        if tok == "-libmil":
-            continue
-
-        # preprocessor / include / library passthrough
-        if base in PASSTHROUGH_ARG:
-            flags.append(tok)
-            continue
-        if tok.startswith("-I") or tok.startswith("-D") or tok.startswith("-U"):
-            flags.append(tok)
-            continue
-        if tok.startswith("-l") or tok.startswith("-L"):
-            if tok in SUN_LIBS:
-                res.warnings.append(
-                    f"{tok}: Sun-only library; dropped (see docs/MANUAL.md §5.2)")
+        rule = _match_rule(tok, base, val)
+        if rule is not None:
+            for emit in rule.emit:
+                flags.append(emit.format(tok=tok, base=base, val=val))
+            if rule.isa:
+                _record_isa(res, base, val)
                 continue
-            flags.append(tok)
+            if rule.warn:
+                res.warnings.append(rule.warn.format(
+                    tok=tok, base=base, val=val,
+                    eqval=("=" + val) if val else ""))
+                continue
+            if rule.error:
+                res.errors.append(rule.error.format(tok=tok))
+                continue
             continue
 
         if tok.startswith("-"):

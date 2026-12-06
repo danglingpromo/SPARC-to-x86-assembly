@@ -39,7 +39,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 
-from . import asmparse
+from . import asmparse, detect
 
 from . import compare, normalize as norm_mod, flags as flags_mod
 
@@ -344,31 +344,10 @@ HEADER = """\
 def _dialect_of(lines) -> str:
     """Guess the dialect of a listing from its register names.
 
-    Mnemonics are a poor test: the classifier's SPARC table only names the
-    operations it cares about, so most SPARC mnemonics fall through to INT and
-    the x86 listing "parses" as SPARC without complaint. Registers are
-    unambiguous. SPARC uses %g/%o/%l/%i/%f plus %sp/%fp; x86-64 uses
-    %r*/%e*/%xmm/%ymm/%st with an explicit %rsp. Score a few known mnemonics
-    too, but let registers dominate.
+    Thin wrapper over :func:`f77port.detect.dialect_of`, kept because the set
+    pipeline is the main consumer and tests reach for it here.
     """
-    from . import asmparse
-    sparc_regs = 0
-    x86_regs = 0
-    for ln in lines:
-        if ln.kind is not asmparse.Kind.INSTR:
-            continue
-        for op in ln.operands:
-            tok = op.strip()
-            if not tok.startswith("%"):
-                continue
-            low = tok.lower()
-            if low.startswith(("%g", "%o", "%l", "%i", "%f", "%sp", "%fp")):
-                sparc_regs += 1
-            elif low.startswith(("%r", "%e", "%xmm", "%ymm", "%zmm", "%st")):
-                x86_regs += 1
-    if not sparc_regs and not x86_regs:
-        return ""
-    return "sparc" if sparc_regs > x86_regs else "x86"
+    return detect.dialect_of(lines)
 
 
 def _candidate_listings(directory: pathlib.Path,
@@ -383,7 +362,6 @@ def _candidate_listings(directory: pathlib.Path,
     came back as "nearby=3". The dialect is decided by register names, which
     cannot be confused.
     """
-    from . import asmparse, compare
     out: list[pathlib.Path] = []
     for p in sorted(directory.iterdir()):
         if not p.is_file() or (exclude is not None and p == exclude):
@@ -397,31 +375,39 @@ def _candidate_listings(directory: pathlib.Path,
         if not text.strip():
             continue
         lines = asmparse.parse(text, asmparse.SPARC)
-        if compare._looks_like_build_log(lines):
+        if detect.looks_like_build_log(lines):
             continue
         if not any(ln.kind is asmparse.Kind.INSTR for ln in lines):
             continue
-        if _dialect_of(lines) == "sparc":
+        if detect.dialect_of(lines) == "sparc":
             out.append(p)
     return out
 
 
-def analyze(directory: pathlib.Path | str,
-            name: str,
-            *,
-            compiler: str = "gfortran",
-            sun_flags: list[str] | None = None,
-            extra_flags: list[str] | None = None,
-            compile_object: bool = False,
-            rebuild_x86: bool = False,
-            level: str = "safe",
-            write: bool = True) -> AnalysisResult:
-    """Locate, compare and normalize one set. Never destroys input files."""
-    files = discover(directory, name)
-    res = AnalysisResult(files=files)
-    extra = list(extra_flags or [])
+@dataclass
+class _AnalysisContext:
+    """Everything the analysis steps need, and everything they accumulate.
 
-    # --- 1. SPARC reference is mandatory --------------------------------
+    One object flows through the pipeline instead of a dozen local variables
+    threaded between numbered comment blocks. A new step is a new function that
+    takes and returns this context; the orchestrator never changes.
+    """
+
+    files: SetFiles
+    compiler: str
+    sun_flags: list[str]
+    extra: list[str]
+    rebuild_x86: bool
+    level: str
+    compile_object: bool
+    write: bool
+    result: AnalysisResult
+
+
+def _step_require_sparc_reference(ctx: _AnalysisContext) -> None:
+    """Step 1: the SPARC reference is mandatory and cannot be generated here."""
+    files = ctx.result.files
+    name = ctx.files.name
     if files.sparc_asm is None:
         raise SetError(
             f"missing {name}.sparc.s in {files.directory}\n"
@@ -435,15 +421,21 @@ def analyze(directory: pathlib.Path | str,
             f"  production flags exactly: with no -xarch, f77 emits 32-bit SPARC,\n"
             f"  and that word size must match your build.")
 
-    # --- 2. x86 listing: use it, or compile it --------------------------
-    #
-    # An existing NAME.x86.s is an *input* and is reused as-is. That is the
-    # right default -- a hand-written or previously verified listing must not
-    # be silently replaced -- but it means a flag change has no effect until
-    # the listing is regenerated. `--rebuild-x86` forces that, and it is the
-    # only way `--sun` and `--extra` can reach the x86 side at all.
+
+def _step_obtain_x86_listing(ctx: _AnalysisContext) -> None:
+    """Step 2: use the existing x86 listing, or compile one.
+
+    An existing NAME.x86.s is an *input* and is reused as-is. That is the
+    right default -- a hand-written or previously verified listing must not
+    be silently replaced -- but it means a flag change has no effect until
+    the listing is regenerated. `--rebuild-x86` forces that, and it is the
+    only way `--sun` and `--extra` can reach the x86 side at all.
+    """
+    res = ctx.result
+    files = res.files
+    name = files.name
     x86_asm = files.x86_asm
-    if x86_asm is not None and rebuild_x86:
+    if x86_asm is not None and ctx.rebuild_x86:
         if files.x86_source is None:
             raise SetError(
                 f"cannot rebuild {x86_asm.name}: no {name}.x86.f/.F in "
@@ -460,7 +452,8 @@ def analyze(directory: pathlib.Path | str,
                 f"{files.directory}\n"
                 f"  Provide the x86 assembly, or the Fortran source so it can be "
                 f"compiled here.")
-        tr = flags_mod.translate(sun_flags or ["-g", "-O", "-KPIC", "-DSYSV"])
+        tr = flags_mod.translate(ctx.sun_flags or
+                                 ["-g", "-O", "-KPIC", "-DSYSV"])
         # An unsupported flag is fatal here, not a note. Compiling anyway would
         # build the x86 side from a flag list the SPARC reference never saw,
         # and the resulting difference would surface as a numerics problem --
@@ -468,17 +461,22 @@ def analyze(directory: pathlib.Path | str,
         if tr.errors:
             res.verdict = "FAIL"
             res.problems.extend(tr.errors)
-            return res
+            raise _Stop()
         x86_asm = files.directory / f"{name}.x86.s"
-        _compile_to_asm(files.x86_source, x86_asm, compiler,
-                        tr.gfortran_flags, extra)
+        _compile_to_asm(files.x86_source, x86_asm, ctx.compiler,
+                        tr.gfortran_flags, ctx.extra)
         res.generated_x86 = True
         res.notes.append(f"generated {x86_asm.name} from {files.x86_source.name}")
     res.x86_asm = x86_asm
 
-    # --- 3. compare -----------------------------------------------------
+
+def _step_compare(ctx: _AnalysisContext) -> None:
+    """Step 3: compare the two listings and record the verdict."""
+    res = ctx.result
+    files = res.files
+    name = files.name
     sparc_text = files.sparc_asm.read_text(errors="replace")
-    x86_text = x86_asm.read_text(errors="replace")
+    x86_text = res.x86_asm.read_text(errors="replace")
     report = compare.build_report(sparc_text, x86_text)
     res.report = report
     verdict, notes, problems = _verdict(report)
@@ -492,43 +490,46 @@ def analyze(directory: pathlib.Path | str,
     # chose (trouble_sub.s) or the wrapper captured a log under the expected
     # name. Looking for real assembly by content is more useful than repeating
     # the convention the user already followed.
-    if report.build_log or report.wrong_lang or report.binary:
-        bad = report.build_log or report.wrong_lang or report.binary
-        if bad == "sparc":
-            cands = _candidate_listings(files.directory, exclude=files.sparc_asm)
-            res.candidate_listings = [p.name for p in cands]
-            if cands:
-                res.problems.append(
-                    f"{files.sparc_asm.name} is not assembly; these nearby "
-                    f"files look like real listings: "
-                    + ", ".join(p.name for p in cands)
-                    + f"  (rename one to {files.sparc_asm.name}, or pass it as "
-                      f"the reference)")
-            else:
-                res.problems.append(
-                    f"{files.sparc_asm.name} is not assembly and no other "
-                    f"listing was found in {files.directory} -- regenerate it "
-                    f"on the Solaris machine with "
-                    f"'f77 -g -O -KPIC -DSYSV -c {name}.f -o {name}.o' then "
-                    f"'dis {name}.o > {name}.sparc.s' and copy it here")
+    bad = report.build_log or report.wrong_lang or report.binary
+    if bad == "sparc":
+        cands = _candidate_listings(files.directory, exclude=files.sparc_asm)
+        res.candidate_listings = [p.name for p in cands]
+        if cands:
+            res.problems.append(
+                f"{files.sparc_asm.name} is not assembly; these nearby "
+                f"files look like real listings: "
+                + ", ".join(p.name for p in cands)
+                + f"  (rename one to {files.sparc_asm.name}, or pass it as "
+                  f"the reference)")
+        else:
+            res.problems.append(
+                f"{files.sparc_asm.name} is not assembly and no other "
+                f"listing was found in {files.directory} -- regenerate it "
+                f"on the Solaris machine with "
+                f"'f77 -g -O -KPIC -DSYSV -c {name}.f -o {name}.o' then "
+                f"'dis {name}.o > {name}.sparc.s' and copy it here")
 
-    # --- 4. normalize ---------------------------------------------------
+
+def _step_normalize(ctx: _AnalysisContext) -> None:
+    """Step 4: normalize the x86 listing and measure what changed."""
+    res = ctx.result
+    x86_text = res.x86_asm.read_text(errors="replace")
     norm = norm_mod.normalize(x86_text,
                               expand_fmas=True,
                               add_guard=True,
                               shim_calls=False,
                               check=True,
-                              level=level)
+                              level=ctx.level)
     res.normalize_result = norm
 
     if norm.unsupported:
         res.verdict = "FAIL"
         res.problems.append(f"cannot normalize: {norm.unsupported}")
-        return res
+        raise _Stop()
     if norm.verify is not None and not norm.verify.ok:
         res.verdict = "FAIL"
         res.problems.extend(norm.verify.problems)
-        return res
+        raise _Stop()
 
     # A guard that normalization declined to insert is not a cosmetic gap: it
     # is the difference between a subnormal result and a silent zero when the
@@ -549,7 +550,7 @@ def analyze(directory: pathlib.Path | str,
         for note in getattr(gr, "notes", ()):
             res.problems.append(f"guard: {note}")
         res.verdict = "FAIL"
-        return res
+        raise _Stop()
 
     # instruction-class deltas between the original and the new listing
     before = _count_classes(x86_text, "x86")
@@ -568,13 +569,20 @@ def analyze(directory: pathlib.Path | str,
         asmparse.parse(x86_text, asmparse.X86),
         asmparse.parse(norm.text, asmparse.X86))
 
-    # --- 5. write outputs ----------------------------------------------
-    #
-    # The verdict is decided before anything is written. Computing it after the
-    # write meant a FAIL still produced a .new.x86.s and .new.x86.o: a
-    # valid-looking object that had never been checked, next to a non-zero exit
-    # code. Success is defined once on the Report so this cannot drift from
-    # what the CLI prints.
+
+def _step_verdict_and_write(ctx: _AnalysisContext) -> None:
+    """Step 5: decide the verdict, then write outputs only if it passes.
+
+    The verdict is decided before anything is written. Computing it after the
+    write meant a FAIL still produced a .new.x86.s and .new.x86.o: a
+    valid-looking object that had never been checked, next to a non-zero exit
+    code. Success is defined once on the Report so this cannot drift from
+    what the CLI prints.
+    """
+    res = ctx.result
+    files = res.files
+    name = files.name
+    norm = res.normalize_result
     res.verdict = "PASS" if res.report.ok else "FAIL"
     if res.verdict != "PASS":
         if res.report.empty:
@@ -600,22 +608,71 @@ def analyze(directory: pathlib.Path | str,
                 f"the loop body differs: class {worst[0]} share differs by "
                 f"{worst[1]:.3f} inside the loop, which the whole-file ratio "
                 f"hides")
-        return res
+        return
 
-    if write:
+    if ctx.write:
         header = HEADER.format(name=name,
                                sparc=files.sparc_asm.name,
-                               origin=x86_asm.name)
+                               origin=res.x86_asm.name)
         new_asm = files.out("s")
         new_asm.write_text(header + norm.text)
         res.new_asm = new_asm
 
-        if compile_object:
+        if ctx.compile_object:
             new_obj = files.out("o")
             _assemble(new_asm, new_obj)
             res.new_obj = new_obj
 
-    return res
+
+class _Stop(Exception):
+    """Raised by a step that has already recorded a FAIL verdict.
+
+    The pipeline stops here without writing anything. Using an exception keeps
+    the early-return bookkeeping out of every step and makes "did we finish?"
+    one question asked in one place.
+    """
+
+
+#: The analysis pipeline, in order. A new stage is a new entry here plus a
+#: function above; nothing else changes.
+PIPELINE = (
+    _step_require_sparc_reference,
+    _step_obtain_x86_listing,
+    _step_compare,
+    _step_normalize,
+    _step_verdict_and_write,
+)
+
+
+def analyze(directory: pathlib.Path | str,
+            name: str,
+            *,
+            compiler: str = "gfortran",
+            sun_flags: list[str] | None = None,
+            extra_flags: list[str] | None = None,
+            compile_object: bool = False,
+            rebuild_x86: bool = False,
+            level: str = "safe",
+            write: bool = True) -> AnalysisResult:
+    """Locate, compare and normalize one set. Never destroys input files."""
+    files = discover(directory, name)
+    ctx = _AnalysisContext(
+        files=files,
+        compiler=compiler,
+        sun_flags=list(sun_flags or []),
+        extra=list(extra_flags or []),
+        rebuild_x86=rebuild_x86,
+        level=level,
+        compile_object=compile_object,
+        write=write,
+        result=AnalysisResult(files=files),
+    )
+    for step in PIPELINE:
+        try:
+            step(ctx)
+        except _Stop:
+            break
+    return ctx.result
 
 
 def receipt(res: AnalysisResult) -> str:

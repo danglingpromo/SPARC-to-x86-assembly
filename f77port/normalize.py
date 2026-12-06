@@ -123,6 +123,17 @@ GUARD_RESERVE = 16
 _PROLOGUE_HEAD = ("pushq", "push")
 
 
+def _is_guard_slot(op: str) -> bool:
+    """True if ``op`` addresses one of the guard's own stack slots.
+
+    Guard slots are addressed relative to %rbp with a per-function offset;
+    identify guard ops by mnemonic + register form, not a fixed offset.
+    Framed slots are -K(%rbp); leaf slots live in the red zone.
+    """
+    return (op.endswith("(%rbp)") and op.startswith("-")) or \
+           op in ("(%rsp)", "4(%rsp)", "-4(%rsp)", "-8(%rsp)")
+
+
 @dataclass
 class GuardResult:
     text: list[str]
@@ -198,6 +209,124 @@ def _function_entries(lines: list[Line]) -> list[tuple[str, int]]:
     return entries
 
 
+@dataclass
+class _FunctionSpan:
+    """One function body: its name, start index and end index."""
+
+    name: str
+    start: int
+    end: int
+
+    @property
+    def first_instr(self) -> int | None:
+        return self._first
+
+    def __post_init__(self) -> None:
+        self._first = None  # filled by _spans()
+
+
+def _spans(lines: list[Line]) -> list[_FunctionSpan]:
+    """Divide *lines* into function bodies using the symbol directives.
+
+    Each span's ``end`` is the start of the next function (or EOF), so the
+    spans tile the file exactly once.
+    """
+    entries = _function_entries(lines)
+    n = len(lines)
+    spans: list[_FunctionSpan] = []
+    for k, (name, start) in enumerate(entries):
+        end = entries[k + 1][1] if k + 1 < len(entries) else n
+        sp = _FunctionSpan(name, start, end)
+        sp._first = next((j for j in range(start, end)
+                          if lines[j].kind is Kind.INSTR), None)
+        spans.append(sp)
+    return spans
+
+
+def _frame_sizes(lines: list[Line], spans: list[_FunctionSpan]
+                 ) -> dict[int, int]:
+    """Map the ``movq %rsp,%rbp`` index of each framed function to its frame size.
+
+    The size is the largest of the compiler's own ``subq $N, %rsp`` and the
+    deepest ``-N(%rbp)`` reference, so the guard slots are placed below
+    everything the function already uses.
+    """
+    frame_at: dict[int, int] = {}
+    for sp in spans:
+        for j in range(sp.start, sp.end):
+            lj = lines[j]
+            if lj.kind is Kind.INSTR and lj.mnemonic in ("movq", "mov") \
+                    and [o.strip() for o in lj.operands] == ["%rsp", "%rbp"]:
+                frame_at[j] = max(_frame_size(lines, j, sp.end),
+                                  _deepest_rbp_offset(lines, j, sp.end))
+                break
+    return frame_at
+
+
+def _guard_leaf_prologue() -> list[str]:
+    """The red-zone MXCSR guard a leaf function gets at entry."""
+    return [
+        "\tstmxcsr\t-8(%rsp)",
+        "\tmovl\t-8(%rsp), %eax",
+        f"\tandl\t${MXCSR_CLEAR_MASK}, %eax",
+        "\tmovl\t%eax, -4(%rsp)",
+        "\tldmxcsr\t-4(%rsp)",
+    ]
+
+
+def _guard_framed_prologue(slots: tuple[str, str]) -> list[str]:
+    """The %rbp-anchored MXCSR guard a framed function gets at entry."""
+    return [
+        f"\tsubq\t${GUARD_RESERVE}, %rsp",
+        f"\tstmxcsr\t{slots[0]}",
+        f"\tmovl\t{slots[0]}, %eax",
+        f"\tandl\t${MXCSR_CLEAR_MASK}, %eax",
+        f"\tmovl\t%eax, {slots[1]}",
+        f"\tldmxcsr\t{slots[1]}",
+    ]
+
+
+def _guard_leaf_body(lines: list[Line], first: int, end: int,
+                     res: GuardResult) -> int:
+    """Rewrite a leaf function with a red-zone guard. Returns the new index."""
+    res.text.extend(_guard_leaf_prologue())
+    res.text.append(lines[first].raw)
+    j = first + 1
+    while j < end:
+        lj = lines[j]
+        if lj.kind is Kind.INSTR and lj.mnemonic in ("ret", "retq"):
+            res.text.append("\tldmxcsr\t-8(%rsp)")
+            res.restore_inserted += 1
+        res.text.append(lj.raw)
+        j += 1
+    return end
+
+
+def _classify_function(body: list[Line]) -> tuple[bool, bool]:
+    """(makes calls, has a frame-pointer prologue) for one function body."""
+    has_call = any(b.kind is Kind.INSTR and
+                   (b.mnemonic in ("call", "callq")) for b in body)
+    has_fp = any(b.kind is Kind.INSTR and b.mnemonic in _PROLOGUE_HEAD
+                 and b.operands == ["%rbp"] for b in body)
+    return has_call, has_fp
+
+
+def _red_zone_conflict(body: list[Line]) -> str | None:
+    """The first negative %rsp operand in a leaf body, or None.
+
+    A leaf that addresses its own red zone cannot also have the guard live
+    there, so this is the "decline rather than corrupt" test.
+    """
+    for b in body:
+        if b.kind is not Kind.INSTR:
+            continue
+        for o in b.operands:
+            o = o.strip()
+            if o.startswith("-") and o.endswith("(%rsp)"):
+                return o
+    return None
+
+
 def insert_mxcsr_guard(lines: list[Line]) -> GuardResult:
     """Insert an MXCSR save/mask/load into every function, two ways.
 
@@ -216,22 +345,9 @@ def insert_mxcsr_guard(lines: list[Line]) -> GuardResult:
     call-bearing function without a frame pointer is reported, never guessed.
     """
     res = GuardResult(text=[])
-    entries = _function_entries(lines)
+    spans = _spans(lines)
+    frame_at = _frame_sizes(lines, spans)
     n = len(lines)
-
-    def span_end(k: int) -> int:
-        return entries[k + 1][1] if k + 1 < len(entries) else n
-
-    frame_at: dict[int, int] = {}
-    for k, (name, start) in enumerate(entries):
-        end = span_end(k)
-        for j in range(start, end):
-            lj = lines[j]
-            if lj.kind is Kind.INSTR and lj.mnemonic in ("movq", "mov") \
-                    and [o.strip() for o in lj.operands] == ["%rsp", "%rbp"]:
-                frame_at[j] = max(_frame_size(lines, j, end),
-                                  _deepest_rbp_offset(lines, j, end))
-                break
 
     i = 0
     depth = 0
@@ -247,76 +363,31 @@ def insert_mxcsr_guard(lines: list[Line]) -> GuardResult:
             i += 1
             continue
 
-        handled = False
-        for k, (name, start) in enumerate(entries):
-            if start > i:
-                break
-            if start < i or start == n:
-                continue
-            # i is at or just past this function's label; walk to 1st instr
-            break
-        # Determine if this instruction is the first instruction of a function
-        cur = None
-        for k, (name, start) in enumerate(entries):
-            if start <= i < span_end(k):
-                first_instr = next((j for j in range(start, span_end(k))
-                                    if lines[j].kind is Kind.INSTR), None)
-                cur = (k, name, start, first_instr)
-                break
-
-        if cur and cur[3] == i:
-            k, name, start, first_instr = cur
-            end = span_end(k)
-            body = lines[first_instr:end]
-            has_call = any(b.kind is Kind.INSTR and
-                           (b.mnemonic in ("call", "callq")) for b in body)
-            has_fp = any(b.kind is Kind.INSTR and b.mnemonic in _PROLOGUE_HEAD
-                         and b.operands == ["%rbp"] for b in body)
-
-            if has_fp:
-                # framed path handled by the state machine below
-                pass
-            elif has_call:
-                res.notes.append(
-                    f"{name}: makes calls but has no frame pointer; "
-                    f"MXCSR guard not inserted (rebuild with -fno-omit-frame-pointer)")
-            else:
-                # Leaf: no frame pointer, so frame-relative offsets are
-                # %rsp-based. Moving %rsp would shift them all and corrupt
-                # stack arguments, so use the ABI red zone instead -- stable
-                # for the whole body because a leaf makes no calls. gcc emits
-                # no negative %rsp offsets here; if one appears we decline
-                # below rather than corrupt it.
-                neg = [o.strip() for b in body
-                       if b.kind is Kind.INSTR for o in b.operands
-                       if o.strip().startswith("-") and o.strip().endswith("(%rsp)")]
-                if neg:
+        # Is this the first instruction of a function? If so, decide the
+        # strategy for the whole body up front: framed (handled by the state
+        # machine below), leaf (rewritten here in one pass), or declined.
+        span = next((s for s in spans if s.start <= i < s.end), None)
+        if span is not None and span.first_instr == i:
+            body = lines[span.first_instr:span.end]
+            has_call, has_fp = _classify_function(body)
+            if not has_fp:
+                if has_call:
                     res.notes.append(
-                        f"{name}: leaf function addresses its red zone "
-                        f"({neg[0]}); MXCSR guard not inserted to avoid "
-                        f"overwriting it. Rebuild with -fno-omit-frame-pointer.")
+                        f"{span.name}: makes calls but has no frame pointer; "
+                        f"MXCSR guard not inserted (rebuild with "
+                        f"-fno-omit-frame-pointer)")
                 else:
-                    res.text.extend([
-                        "\tstmxcsr\t-8(%rsp)",
-                        "\tmovl\t-8(%rsp), %eax",
-                        f"\tandl\t${MXCSR_CLEAR_MASK}, %eax",
-                        "\tmovl\t%eax, -4(%rsp)",
-                        "\tldmxcsr\t-4(%rsp)",
-                    ])
-                    res.guards_inserted += 1
-                    res.text.append(ln.raw)
-                    j = i + 1
-                    while j < end:
-                        lj = lines[j]
-                        if lj.kind is Kind.INSTR and lj.mnemonic in ("ret", "retq"):
-                            res.text.append("\tldmxcsr\t-8(%rsp)")
-                            res.restore_inserted += 1
-                        res.text.append(lj.raw)
-                        j += 1
-                    i = end
-                    handled = True
-        if handled:
-            continue
+                    neg = _red_zone_conflict(body)
+                    if neg:
+                        res.notes.append(
+                            f"{span.name}: leaf function addresses its red "
+                            f"zone ({neg}); MXCSR guard not inserted to avoid "
+                            f"overwriting it. Rebuild with "
+                            f"-fno-omit-frame-pointer.")
+                    else:
+                        i = _guard_leaf_body(lines, i, span.end, res)
+                        res.guards_inserted += 1
+                        continue
 
         # ---- framed-function state machine -------------------------------
         m = ln.mnemonic
@@ -332,17 +403,8 @@ def insert_mxcsr_guard(lines: list[Line]) -> GuardResult:
             depth = 2
             res.text.append(ln.raw)
             frame = frame_at.get(i, 0)
-            save_off = frame + 16
-            work_off = frame + 12
-            slots = (f"-{save_off}(%rbp)", f"-{work_off}(%rbp)")
-            res.text.extend([
-                f"\tsubq\t${GUARD_RESERVE}, %rsp",
-                f"\tstmxcsr\t{slots[0]}",
-                f"\tmovl\t{slots[0]}, %eax",
-                f"\tandl\t${MXCSR_CLEAR_MASK}, %eax",
-                f"\tmovl\t%eax, {slots[1]}",
-                f"\tldmxcsr\t{slots[1]}",
-            ])
+            slots = (f"-{frame + 16}(%rbp)", f"-{frame + 12}(%rbp)")
+            res.text.extend(_guard_framed_prologue(slots))
             res.guards_inserted += 1
             guarded = True
             i += 1
@@ -454,21 +516,9 @@ def verify(text_lines: list[str]) -> VerifyResult:
     instr = [(ln.mnemonic, [o.strip() for o in ln.operands])
              for ln in lines if ln.kind is Kind.INSTR]
 
-    # guard slots are addressed relative to %rbp with a per-function offset;
-    # identify guard ops by mnemonic + register form, not a fixed offset.
-    def _is_guard_slot(op: str) -> bool:
-        # framed slots are -K(%rbp); leaf slots are (%rsp) / 4(%rsp)
-        return (op.endswith("(%rbp)") and op.startswith("-")) or \
-               op in ("(%rsp)", "4(%rsp)", "-4(%rsp)", "-8(%rsp)")
-
     # Every guard save introduces a slot; every return path must restore *some*
     # saved slot.  Leaf functions legitimately restore more times than they save
     # (one restore per `ret`), so we check per-function, not by global totals.
-    def _is_guard_slot(op: str) -> bool:
-        # framed slots are -K(%rbp); leaf slots are (%rsp) / 4(%rsp)
-        return (op.endswith("(%rbp)") and op.startswith("-")) or \
-               op in ("(%rsp)", "4(%rsp)", "-4(%rsp)", "-8(%rsp)")
-
     saves = 0
     restores = 0
     for i, (m, ops) in enumerate(instr):

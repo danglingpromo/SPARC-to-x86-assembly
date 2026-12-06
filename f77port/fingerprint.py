@@ -78,15 +78,6 @@ CLASS_ORDER = (
 #: check. Every other class is still carried as set membership.
 COUNTED = ("FADD", "FMUL", "FSUB", "FCOM")
 
-_VERDICT = {"unknown": 0, "PASS": 1, "FAIL": 2, "EMPTY": 3}
-_VERDICT_R = {v: k for k, v in _VERDICT.items()}
-_SIDE = {"": 0, "sparc": 1, "x86": 2, "both": 3}
-_SIDE_R = {v: k for k, v in _SIDE.items()}
-_SWAPPED = {"": 0, "sparc-is-x86": 1, "x86-is-sparc": 2}
-_SWAPPED_R = {v: k for k, v in _SWAPPED.items()}
-_LOOP = {None: 0, True: 1, False: 2}
-_LOOP_R = {v: k for k, v in _LOOP.items()}
-
 _STRUCT = struct.Struct(">BBBBBBBBHHHHBBBBBBBBB")
 _NBYTES = _STRUCT.size          # 25
 _NCHARS = 40                    # 25 * 8 / 5 = 40 exactly; no padding
@@ -95,204 +86,147 @@ _PAD = _NCHARS * 5 - _NBYTES * 8    # 0
 #: Sentinel for "no class diverged" in the 4-bit worst_class field.
 _NO_CLASS = 15
 
-#: First token of the side that failed to parse, bucketed. Knowing *what* the
-#: bad file starts with distinguishes the failure modes that look identical in
-#: the flag bits -- a build log ("compiling", "f77", "rc=") and a Fortran
-#: source ("subroutine") both report build_log or wrong_lang, and a truncated
-#: listing reports empty with no clue why.
-_TOKEN = {
-    "": 0, "-": 0,
-    "compiling": 1, "f77": 1, "gfortran": 1, "gcc": 1, "rc=": 1,
-    "subroutine": 2, "program": 2, "function": 2, "module": 2,
-    "block": 2, "real": 2, "dimension": 2, "implicit": 2,
-    ".file": 3, ".text": 3, ".section": 3, ".globl": 3,
-    "!": 4, "#": 4, "c": 4, "\\x7fELF": 5, "elf": 5,
-}
-_TOKEN_R = {0: "", 1: "build-cmd", 2: "fortran", 3: "asm", 4: "prose",
-            5: "binary"}
 
+class FingerprintCodec:
+    """Packs and unpacks the hand-typeable verdict code.
 
-def _mask(names) -> int:
-    """Bitmask of class names.
-
-    Accepts either spelling. ``RatioComparison.sparc`` is keyed by the lowercase
-    enum *value* ("fcom"), while ``only_in_sparc`` and CLASS_ORDER use the
-    uppercase enum *name* ("FCOM"). Comparing them directly silently produced a
-    zero mask, so the field looked empty rather than wrong -- the same
-    case-mismatch that made _worst_class always report none.
+    The ten ``_X``/``_X_R`` table pairs that used to live at module scope are
+    class attributes here: one object owns the wire format, its field tables
+    and its bit packing, so a layout change touches one place instead of ten
+    dicts plus twelve free functions. The module-level ``encode``/``decode``/
+    ``describe`` below are thin wrappers over a shared instance, so every
+    existing call site keeps working.
     """
-    m = 0
-    for n in names or ():
-        key = str(n).upper()
-        if key in CLASS_ORDER:
-            m |= 1 << CLASS_ORDER.index(key)
-    return m
 
+    VERSION = VERSION
 
-def _unmask(m: int) -> list[str]:
-    return [n for i, n in enumerate(CLASS_ORDER) if m & (1 << i)]
+    #: Crockford base32: no I, L, O or U. Confusable characters are folded on input.
+    ALPHABET = _ALPHABET
+    DECODE = _DECODE
+    #: Input folding: the characters a human mistypes for a valid one.
+    FOLD = _FOLD
 
+    #: Canonical class order. Frozen. Append only.
+    CLASS_ORDER = CLASS_ORDER
+    #: The classes whose per-side counts are stored verbatim.
+    COUNTED = COUNTED
 
-def _cap(n) -> int:
-    try:
-        return max(0, min(255, int(n)))
-    except (TypeError, ValueError):
-        return 0
+    VERDICT = {"unknown": 0, "PASS": 1, "FAIL": 2, "EMPTY": 3}
+    SIDE = {"": 0, "sparc": 1, "x86": 2, "both": 3}
+    SWAPPED = {"": 0, "sparc-is-x86": 1, "x86-is-sparc": 2}
+    LOOP = {None: 0, True: 1, False: 2}
 
+    #: First token of the side that failed to parse, bucketed. Knowing *what*
+    #: the bad file starts with distinguishes the failure modes that look
+    #: identical in the flag bits -- a build log ("compiling", "f77", "rc=")
+    #: and a Fortran source ("subroutine") both report build_log or wrong_lang,
+    #: and a truncated listing reports empty with no clue why.
+    TOKEN = {
+        "": 0, "-": 0,
+        "compiling": 1, "f77": 1, "gfortran": 1, "gcc": 1, "rc=": 1,
+        "subroutine": 2, "program": 2, "function": 2, "module": 2,
+        "block": 2, "real": 2, "dimension": 2, "implicit": 2,
+        ".file": 3, ".text": 3, ".section": 3, ".globl": 3,
+        "!": 4, "#": 4, "c": 4, "\\x7fELF": 5, "elf": 5,
+    }
 
-def _verdict_of(rep) -> str:
-    if rep is None:
-        return "unknown"
-    if getattr(rep, "empty", False):
-        return "EMPTY"
-    # Report.ok is the one definition of success; it already accounts for a
-    # trusted loop-body check that failed under a passing whole-file ratio.
-    return "PASS" if getattr(rep, "ok", False) else "FAIL"
+    # -- reverse tables, derived once ---------------------------------------
 
+    VERDICT_R = {v: k for k, v in VERDICT.items()}
+    SIDE_R = {v: k for k, v in SIDE.items()}
+    SWAPPED_R = {v: k for k, v in SWAPPED.items()}
+    LOOP_R = {v: k for k, v in LOOP.items()}
+    TOKEN_R = {0: "", 1: "build-cmd", 2: "fortran", 3: "asm", 4: "prose",
+               5: "binary"}
 
-def _first_token_bucket(rep) -> int:
-    """Bucket the first token of whichever side failed to parse."""
-    raw = str(getattr(rep, "first_token", "-") or "-")
-    if raw.startswith("\x7fELF"):
-        return 5
-    tok = raw.strip().lower()
-    if tok in _TOKEN:
-        return _TOKEN[tok]
-    for key, val in sorted(_TOKEN.items(), key=lambda kv: -len(kv[0])):
-        if key and tok.startswith(key):
-            return val
-    # Wrapper scripts name their status fields variously: sparc_compiler_rc=0,
-    # x86_rc=0, rc=0. A leading <word>_rc= is a build command even when the
-    # token is not in the table above.
-    import re
-    if re.match(r"^[a-z_][a-z0-9_]*_?(rc|status|result)=", tok):
-        return 1
-    return 0
+    # -- bit packing ----------------------------------------------------------
 
+    @staticmethod
+    def to_b32(raw: bytes) -> str:
+        """Big-endian bit packing, 5 bits per character, zero padded on the right."""
+        n = int.from_bytes(raw, "big")
+        n <<= _PAD
+        out = []
+        for i in range(_NCHARS - 1, -1, -1):
+            out.append(_ALPHABET[(n >> (i * 5)) & 0x1F])
+        return "".join(out)
 
-def _worst_class(rep) -> int:
-    """Index of the class with the largest share deviation, or _NO_CLASS.
+    @staticmethod
+    def from_b32(text: str) -> bytes:
+        n = 0
+        for ch in text:
+            n = (n << 5) | _DECODE[ch]
+        n >>= _PAD
+        return n.to_bytes(_NBYTES, "big")
 
-    ``deviations`` is keyed by the lowercase class value ("fcom"), while
-    CLASS_ORDER holds the enum names ("FCOM"). Comparing them directly always
-    missed, so every code reported worst_class as none -- the one field the
-    expanded layout was added to carry.
-    """
-    if rep is None:
-        return _NO_CLASS
-    devs = getattr(rep.ratios, "deviations", None) or {}
-    if not devs:
-        return _NO_CLASS
-    name = max(devs.items(), key=lambda kv: kv[1])[0].upper()
-    if name not in CLASS_ORDER:
-        return _NO_CLASS
-    return CLASS_ORDER.index(name)
+    @staticmethod
+    def check_padding(text: str) -> None:
+        """Reject a code whose padding bits are not zero.
 
+        Currently a no-op: 25 bytes divides evenly into 40 characters. It stays
+        so that a future layout change which reintroduces padding cannot
+        silently lose the typo detection, and so the property is asserted
+        rather than assumed.
+        """
+        if _PAD == 0:
+            return
+        n = 0
+        for ch in text:
+            n = (n << 5) | _DECODE[ch]
+        if n & ((1 << _PAD) - 1):
+            raise ValueError(
+                "fingerprint has non-zero padding bits -- the last character is "
+                "wrong (typo?)")
 
-def _to_b32(raw: bytes) -> str:
-    """Big-endian bit packing, 5 bits per character, zero padded on the right."""
-    n = int.from_bytes(raw, "big")
-    n <<= _PAD
-    out = []
-    for i in range(_NCHARS - 1, -1, -1):
-        out.append(_ALPHABET[(n >> (i * 5)) & 0x1F])
-    return "".join(out)
+    # -- field extraction ------------------------------------------------------
 
+    @staticmethod
+    def mask(names) -> int:
+        """Bitmask of class names.
 
-def _from_b32(text: str) -> bytes:
-    n = 0
-    for ch in text:
-        n = (n << 5) | _DECODE[ch]
-    n >>= _PAD
-    return n.to_bytes(_NBYTES, "big")
+        Accepts either spelling. ``RatioComparison.sparc`` is keyed by the
+        lowercase enum *value* ("fcom"), while ``only_in_sparc`` and
+        CLASS_ORDER use the uppercase enum *name* ("FCOM"). Comparing them
+        directly silently produced a zero mask, so the field looked empty
+        rather than wrong -- the same case-mismatch that made worst_class
+        always report none.
+        """
+        m = 0
+        for n in names or ():
+            key = str(n).upper()
+            if key in CLASS_ORDER:
+                m |= 1 << CLASS_ORDER.index(key)
+        return m
 
+    @staticmethod
+    def unmask(m: int) -> list[str]:
+        return [n for i, n in enumerate(CLASS_ORDER) if m & (1 << i)]
 
-def _check_padding(text: str) -> None:
-    """Reject a code whose padding bits are not zero.
+    @staticmethod
+    def cap(n) -> int:
+        try:
+            return max(0, min(255, int(n)))
+        except (TypeError, ValueError):
+            return 0
 
-    Currently a no-op: 25 bytes divides evenly into 40 characters. It stays so
-    that a future layout change which reintroduces padding cannot silently lose
-    the typo detection, and so the property is asserted rather than assumed.
-    """
-    if _PAD == 0:
-        return
-    n = 0
-    for ch in text:
-        n = (n << 5) | _DECODE[ch]
-    if n & ((1 << _PAD) - 1):
-        raise ValueError(
-            "fingerprint has non-zero padding bits -- the last character is "
-            "wrong (typo?)")
+    @staticmethod
+    def verdict_of(rep) -> str:
+        if rep is None:
+            return "unknown"
+        if getattr(rep, "empty", False):
+            return "EMPTY"
+        # Report.ok is the one definition of success; it already accounts for
+        # a trusted loop-body check that failed under a passing whole-file
+        # ratio.
+        return "PASS" if getattr(rep, "ok", False) else "FAIL"
 
-
-def encode(rep, verdict: str | None = None, cands: int = 0,
-           no_compiler: bool = False) -> str:
-    """Pack a Report into 29 typed characters (24 payload + 5 dashes).
-
-    ``cands`` is the number of other files in the directory that parse as real
-    listings (0-7). ``no_compiler`` records that the x86 listing was absent and
-    could not be generated. Neither is in the Report because they describe the
-    directory, not the comparison.
-    """
-    if verdict is None:
-        verdict = _verdict_of(rep)
-
-    b0 = (_VERDICT.get(verdict, 0)
-          | _SIDE.get(getattr(rep, "empty_side", ""), 0) << 2
-          | _SIDE.get(getattr(rep, "build_log", ""), 0) << 4
-          | _SWAPPED.get(getattr(rep, "swapped", ""), 0) << 6)
-
-    flags = 0
-    if getattr(rep, "no_fp", False):
-        flags |= 1
-    if rep is not None and rep.ratios.ok:
-        flags |= 2
-    if rep is not None and rep.leaks.clean:
-        flags |= 4
-    if getattr(rep, "loop_trusted", False):
-        flags |= 8
-
-    b1 = (_SIDE.get(getattr(rep, "wrong_lang", ""), 0)
-          | _SIDE.get(getattr(rep, "binary", ""), 0) << 2
-          | flags << 4)
-
-    lr = getattr(rep, "loop_ratios", None)
-    loop_state = None if lr is None else lr.ok
-    b2 = (_LOOP.get(loop_state, 0) | ((VERSION & 0x7) << 2)
-          | ((min(7, max(0, int(cands))) & 0x7) << 5))
-
-    if no_compiler:
-        b1 |= 0x80    # spare high bit of byte 1
-
-    dev = 0
-    if rep is not None:
-        dev = min(255, max(0, int(round(rep.ratios.worst_deviation * 255))))
-
-    sp = _cap(rep.ratios.sparc_total if rep is not None else 0)
-    xb = _cap(rep.ratios.x86_total if rep is not None else 0)
-
-    b6 = _worst_class(rep) | (_first_token_bucket(rep) << 4)
-
-    loop_dev = 0
-    if lr is not None:
-        loop_dev = min(255, max(0, int(round(lr.worst_deviation * 255))))
-
-    only_s = _mask(getattr(rep.ratios, "only_in_sparc", ())
-                   if rep is not None else ())
-    only_x = _mask(getattr(rep.ratios, "only_in_x86", ())
-                   if rep is not None else ())
-    present_s = _mask(rep.ratios.sparc if rep is not None else ())
-    present_x = _mask(rep.ratios.x86 if rep is not None else ())
-
-    # Per-class counts for the four most common classes, both sides. This is
-    # what turns "fadd share differs by 0.294" into "sparc fadd=0, x86 fadd=18"
-    # -- a fact that can be checked against the listing instead of inferred.
-    def _n(d, cls):
+    @staticmethod
+    def count_of(d, cls: str) -> int:
         """Look a class count up by either spelling.
 
         RatioComparison dicts are keyed by the lowercase enum value ("fcom");
         callers and tests may pass the uppercase name ("FCOM"). This is the
-        third place in this module where comparing them directly failed
+        third place in the old module where comparing them directly failed
         silently, so the normalisation lives in one function.
         """
         if not d:
@@ -302,129 +236,260 @@ def encode(rep, verdict: str | None = None, cands: int = 0,
                 return d[k]
         return 0
 
-    s_counts = [_cap(_n(rep.ratios.sparc if rep is not None else {}, c))
-                for c in COUNTED]
-    x_counts = [_cap(_n(rep.ratios.x86 if rep is not None else {}, c))
-                for c in COUNTED]
+    @classmethod
+    def first_token_bucket(cls, rep) -> int:
+        """Bucket the first token of whichever side failed to parse."""
+        raw = str(getattr(rep, "first_token", "-") or "-")
+        if raw.startswith("\x7fELF"):
+            return 5
+        tok = raw.strip().lower()
+        if tok in cls.TOKEN:
+            return cls.TOKEN[tok]
+        for key, val in sorted(cls.TOKEN.items(), key=lambda kv: -len(kv[0])):
+            if key and tok.startswith(key):
+                return val
+        # Wrapper scripts name their status fields variously: sparc_compiler_rc=0,
+        # x86_rc=0, rc=0. A leading <word>_rc= is a build command even when the
+        # token is not in the table above.
+        import re
+        if re.match(r"^[a-z_][a-z0-9_]*_?(rc|status|result)=", tok):
+            return 1
+        return 0
 
-    body = (bytes((b0, b1, b2, dev, sp, xb, b6, loop_dev))
-            + struct.pack(">HHHH", only_s, only_x, present_s, present_x)
-            + bytes(s_counts) + bytes(x_counts))
-    chk = sum(body) & 0xFF
-    raw = body + bytes((chk,))
-    h = _to_b32(raw)
-    return "-".join(h[i:i + 4] for i in range(0, _NCHARS, 4))
+    @classmethod
+    def worst_class(cls, rep) -> int:
+        """Index of the class with the largest share deviation, or _NO_CLASS.
+
+        ``deviations`` is keyed by the lowercase class value ("fcom"), while
+        CLASS_ORDER holds the enum names ("FCOM"). Comparing them directly
+        always missed, so every code reported worst_class as none -- the one
+        field the expanded layout was added to carry.
+        """
+        if rep is None:
+            return _NO_CLASS
+        devs = getattr(rep.ratios, "deviations", None) or {}
+        if not devs:
+            return _NO_CLASS
+        name = max(devs.items(), key=lambda kv: kv[1])[0].upper()
+        if name not in cls.CLASS_ORDER:
+            return _NO_CLASS
+        return cls.CLASS_ORDER.index(name)
+
+    # -- encode / decode -------------------------------------------------------
+
+    def encode(self, rep, verdict: str | None = None, cands: int = 0,
+               no_compiler: bool = False) -> str:
+        """Pack a Report into 40 base32 characters grouped into quads.
+
+        ``cands`` is the number of other files in the directory that parse as
+        real listings (0-7). ``no_compiler`` records that the x86 listing was
+        absent and could not be generated. Neither is in the Report because
+        they describe the directory, not the comparison.
+        """
+        if verdict is None:
+            verdict = self.verdict_of(rep)
+
+        b0 = (self.VERDICT.get(verdict, 0)
+              | self.SIDE.get(getattr(rep, "empty_side", ""), 0) << 2
+              | self.SIDE.get(getattr(rep, "build_log", ""), 0) << 4
+              | self.SWAPPED.get(getattr(rep, "swapped", ""), 0) << 6)
+
+        flags = 0
+        if getattr(rep, "no_fp", False):
+            flags |= 1
+        if rep is not None and rep.ratios.ok:
+            flags |= 2
+        if rep is not None and rep.leaks.clean:
+            flags |= 4
+        if getattr(rep, "loop_trusted", False):
+            flags |= 8
+
+        b1 = (self.SIDE.get(getattr(rep, "wrong_lang", ""), 0)
+              | self.SIDE.get(getattr(rep, "binary", ""), 0) << 2
+              | flags << 4)
+
+        lr = getattr(rep, "loop_ratios", None)
+        loop_state = None if lr is None else lr.ok
+        b2 = (self.LOOP.get(loop_state, 0) | ((self.VERSION & 0x7) << 2)
+              | ((min(7, max(0, int(cands))) & 0x7) << 5))
+
+        if no_compiler:
+            b1 |= 0x80    # spare high bit of byte 1
+
+        dev = 0
+        if rep is not None:
+            dev = min(255, max(0, int(round(rep.ratios.worst_deviation * 255))))
+
+        sp = self.cap(rep.ratios.sparc_total if rep is not None else 0)
+        xb = self.cap(rep.ratios.x86_total if rep is not None else 0)
+
+        b6 = self.worst_class(rep) | (self.first_token_bucket(rep) << 4)
+
+        loop_dev = 0
+        if lr is not None:
+            loop_dev = min(255, max(0, int(round(lr.worst_deviation * 255))))
+
+        only_s = self.mask(getattr(rep.ratios, "only_in_sparc", ())
+                           if rep is not None else ())
+        only_x = self.mask(getattr(rep.ratios, "only_in_x86", ())
+                           if rep is not None else ())
+        present_s = self.mask(rep.ratios.sparc if rep is not None else ())
+        present_x = self.mask(rep.ratios.x86 if rep is not None else ())
+
+        # Per-class counts for the four most common classes, both sides. This
+        # is what turns "fadd share differs by 0.294" into
+        # "sparc fadd=0, x86 fadd=18" -- a fact that can be checked against
+        # the listing instead of inferred.
+        s_counts = [self.cap(self.count_of(rep.ratios.sparc
+                                           if rep is not None else {}, c))
+                    for c in self.COUNTED]
+        x_counts = [self.cap(self.count_of(rep.ratios.x86
+                                           if rep is not None else {}, c))
+                    for c in self.COUNTED]
+
+        body = (bytes((b0, b1, b2, dev, sp, xb, b6, loop_dev))
+                + struct.pack(">HHHH", only_s, only_x, present_s, present_x)
+                + bytes(s_counts) + bytes(x_counts))
+        chk = sum(body) & 0xFF
+        raw = body + bytes((chk,))
+        h = self.to_b32(raw)
+        return "-".join(h[i:i + 4] for i in range(0, _NCHARS, 4))
+
+    def decode(self, code: str) -> dict:
+        """Unpack a fingerprint. Raises ValueError on a malformed or corrupt code."""
+        h = "".join(ch for ch in code.upper() if ch not in "- \t\n")
+        h = "".join(self.FOLD.get(ch, ch) for ch in h)
+        if len(h) != _NCHARS:
+            raise ValueError(
+                f"fingerprint must be {_NCHARS} characters, got {len(h)}")
+        bad = sorted({ch for ch in h if ch not in self.DECODE})
+        if bad:
+            raise ValueError(f"fingerprint has invalid characters: {''.join(bad)}")
+        self.check_padding(h)
+        raw = self.from_b32(h)
+        (b0, b1, b2, dev, sp, xb, b6, loop_dev,
+         only_s, only_x, present_s, present_x,
+         q0, q1, q2, q3, q4, q5, q6, q7, chk) = _STRUCT.unpack(raw)
+        s_counts = [q0, q1, q2, q3]
+        x_counts = [q4, q5, q6, q7]
+        ver = (b2 >> 2) & 0x7
+        if ver != self.VERSION:
+            raise ValueError(
+                f"fingerprint version {ver}, expected {self.VERSION} -- the "
+                f"code was produced by an older build; re-run analyze to get a "
+                f"current one")
+        if (sum(raw[:24]) & 0xFF) != chk:
+            raise ValueError("fingerprint checksum mismatch (typo?)")
+        sparc_total = sp
+        x86_total = xb
+        unroll = (sparc_total / x86_total) if x86_total else 1.0
+        return {
+            "verdict": self.VERDICT_R.get(b0 & 3, "unknown"),
+            "empty_side": self.SIDE_R.get((b0 >> 2) & 3, ""),
+            "build_log": self.SIDE_R.get((b0 >> 4) & 3, ""),
+            "swapped": self.SWAPPED_R.get((b0 >> 6) & 3, ""),
+            "wrong_lang": self.SIDE_R.get(b1 & 3, ""),
+            "binary": self.SIDE_R.get((b1 >> 2) & 3, ""),
+            "no_fp": bool((b1 >> 4) & 1),
+            "ratio_ok": bool((b1 >> 5) & 1),
+            "leaks_clean": bool((b1 >> 6) & 1),
+            "loop_trusted": bool((b1 >> 7) & 1),
+            "no_compiler": bool((b1 >> 3) & 1),
+            "loop_ratio_ok": self.LOOP_R.get(b2 & 3, None),
+            "candidates": (b2 >> 5) & 0x7,
+            "unroll_factor": unroll,
+            "worst_deviation": dev / 255.0,
+            "sparc_total": sparc_total,
+            "x86_total": x86_total,
+            "worst_class": (self.CLASS_ORDER[b6 & 0xF]
+                            if (b6 & 0xF) < len(self.CLASS_ORDER) else ""),
+            "first_token": self.TOKEN_R.get((b6 >> 4) & 0xF, ""),
+            "loop_deviation": loop_dev / 255.0,
+            "only_in_sparc": self.unmask(only_s),
+            "only_in_x86": self.unmask(only_x),
+            "present_sparc": self.unmask(present_s),
+            "present_x86": self.unmask(present_x),
+            "sparc_counts": {c: n for c, n in zip(self.COUNTED, s_counts)},
+            "x86_counts": {c: n for c, n in zip(self.COUNTED, x_counts)},
+        }
+
+    def describe(self, code: str) -> str:
+        """One line naming what the code says is wrong."""
+        d = self.decode(code)
+        parts = [f"verdict={d['verdict']}"]
+        if d["empty_side"]:
+            parts.append(f"empty={d['empty_side']}")
+        if d["build_log"]:
+            parts.append(f"build-log={d['build_log']}")
+        if d["swapped"]:
+            parts.append(f"swapped={d['swapped']}")
+        if d["wrong_lang"]:
+            parts.append(f"not-asm={d['wrong_lang']}")
+        if d["binary"]:
+            parts.append(f"not-text={d['binary']}")
+        if d["no_fp"]:
+            parts.append("nofp=1")
+        if d["first_token"]:
+            parts.append(f"first={d['first_token']}")
+        if d["candidates"]:
+            parts.append(f"nearby={d['candidates']}")
+        if d["no_compiler"]:
+            parts.append("no-compiler=1")
+        if d["only_in_sparc"]:
+            parts.append("only-sparc=" + ",".join(d["only_in_sparc"]))
+        if d["only_in_x86"]:
+            parts.append("only-x86=" + ",".join(d["only_in_x86"]))
+        parts.append(f"sp={d['sparc_total']} x86={d['x86_total']}")
+        # Per-class counts, SPARC/x86, only where either side is non-zero. This
+        # is the difference between "fadd share differs by 0.294" and
+        # "fadd 18/18, fcom 16/10" -- the latter can be checked against the
+        # listing.
+        diffs = []
+        for c in self.COUNTED:
+            s = d["sparc_counts"].get(c, 0)
+            x = d["x86_counts"].get(c, 0)
+            if s or x:
+                name = c.lower()
+                diffs.append(name if s == x else f"{name} {s}/{x}")
+        if diffs:
+            parts.append("cnt=" + ",".join(diffs))
+        if d["present_sparc"]:
+            parts.append("sparc-has=" + ",".join(
+                c.lower() for c in d["present_sparc"]))
+        if d["present_x86"]:
+            parts.append("x86-has=" + ",".join(
+                c.lower() for c in d["present_x86"]))
+        dev = f"dev={d['worst_deviation']:.3f}"
+        if d["worst_class"]:
+            dev += f"({d['worst_class'].lower()})"
+        parts.append(dev)
+        parts.append(f"unf={d['unroll_factor']:.2f}")
+        if d["loop_ratio_ok"] is not None:
+            parts.append("loop=" + ("ok" if d["loop_ratio_ok"] else "fail"))
+            parts.append(f"loopdev={d['loop_deviation']:.3f}")
+        return " ".join(parts)
+
+
+#: The shared codec. Module functions below delegate to it.
+_CODEC = FingerprintCodec()
+
+
+# ---------------------------------------------------------------------------
+# Module-level API -- thin wrappers over the shared codec
+# ---------------------------------------------------------------------------
+
+
+def encode(rep, verdict: str | None = None, cands: int = 0,
+           no_compiler: bool = False) -> str:
+    """Pack a Report into the hand-typeable code."""
+    return _CODEC.encode(rep, verdict, cands=cands, no_compiler=no_compiler)
 
 
 def decode(code: str) -> dict:
     """Unpack a fingerprint. Raises ValueError on a malformed or corrupt code."""
-    h = "".join(ch for ch in code.upper() if ch not in "- \t\n")
-    h = "".join(_FOLD.get(ch, ch) for ch in h)
-    if len(h) != _NCHARS:
-        raise ValueError(
-            f"fingerprint must be {_NCHARS} characters, got {len(h)}")
-    bad = sorted({ch for ch in h if ch not in _DECODE})
-    if bad:
-        raise ValueError(f"fingerprint has invalid characters: {''.join(bad)}")
-    _check_padding(h)
-    raw = _from_b32(h)
-    (b0, b1, b2, dev, sp, xb, b6, loop_dev,
-     only_s, only_x, present_s, present_x,
-     q0, q1, q2, q3, q4, q5, q6, q7, chk) = _STRUCT.unpack(raw)
-    s_counts = [q0, q1, q2, q3]
-    x_counts = [q4, q5, q6, q7]
-    ver = (b2 >> 2) & 0x7
-    if ver != VERSION:
-        raise ValueError(
-            f"fingerprint version {ver}, expected {VERSION} -- the code was "
-            f"produced by an older build; re-run analyze to get a current one")
-    if (sum(raw[:24]) & 0xFF) != chk:
-        raise ValueError("fingerprint checksum mismatch (typo?)")
-    sparc_total = sp
-    x86_total = xb
-    unroll = (sparc_total / x86_total) if x86_total else 1.0
-    return {
-        "verdict": _VERDICT_R.get(b0 & 3, "unknown"),
-        "empty_side": _SIDE_R.get((b0 >> 2) & 3, ""),
-        "build_log": _SIDE_R.get((b0 >> 4) & 3, ""),
-        "swapped": _SWAPPED_R.get((b0 >> 6) & 3, ""),
-        "wrong_lang": _SIDE_R.get(b1 & 3, ""),
-        "binary": _SIDE_R.get((b1 >> 2) & 3, ""),
-        "no_fp": bool((b1 >> 4) & 1),
-        "ratio_ok": bool((b1 >> 5) & 1),
-        "leaks_clean": bool((b1 >> 6) & 1),
-        "loop_trusted": bool((b1 >> 7) & 1),
-        "no_compiler": bool((b1 >> 3) & 1),
-        "loop_ratio_ok": _LOOP_R.get(b2 & 3, None),
-        "candidates": (b2 >> 5) & 0x7,
-        "unroll_factor": unroll,
-        "worst_deviation": dev / 255.0,
-        "sparc_total": sparc_total,
-        "x86_total": x86_total,
-        "worst_class": (CLASS_ORDER[b6 & 0xF] if (b6 & 0xF) < len(CLASS_ORDER)
-                        else ""),
-        "first_token": _TOKEN_R.get((b6 >> 4) & 0xF, ""),
-        "loop_deviation": loop_dev / 255.0,
-        "only_in_sparc": _unmask(only_s),
-        "only_in_x86": _unmask(only_x),
-        "present_sparc": _unmask(present_s),
-        "present_x86": _unmask(present_x),
-        "sparc_counts": {c: n for c, n in zip(COUNTED, s_counts)},
-        "x86_counts": {c: n for c, n in zip(COUNTED, x_counts)},
-    }
+    return _CODEC.decode(code)
 
 
 def describe(code: str) -> str:
     """One line naming what the code says is wrong."""
-    d = decode(code)
-    parts = [f"verdict={d['verdict']}"]
-    if d["empty_side"]:
-        parts.append(f"empty={d['empty_side']}")
-    if d["build_log"]:
-        parts.append(f"build-log={d['build_log']}")
-    if d["swapped"]:
-        parts.append(f"swapped={d['swapped']}")
-    if d["wrong_lang"]:
-        parts.append(f"not-asm={d['wrong_lang']}")
-    if d["binary"]:
-        parts.append(f"not-text={d['binary']}")
-    if d["no_fp"]:
-        parts.append("nofp=1")
-    if d["first_token"]:
-        parts.append(f"first={d['first_token']}")
-    if d["candidates"]:
-        parts.append(f"nearby={d['candidates']}")
-    if d["no_compiler"]:
-        parts.append("no-compiler=1")
-    if d["only_in_sparc"]:
-        parts.append("only-sparc=" + ",".join(d["only_in_sparc"]))
-    if d["only_in_x86"]:
-        parts.append("only-x86=" + ",".join(d["only_in_x86"]))
-    parts.append(f"sp={d['sparc_total']} x86={d['x86_total']}")
-    # Per-class counts, SPARC/x86, only where either side is non-zero. This is
-    # the difference between "fadd share differs by 0.294" and "fadd 18/18,
-    # fcom 16/10" -- the latter can be checked against the listing.
-    diffs = []
-    for c in COUNTED:
-        s = d["sparc_counts"].get(c, 0)
-        x = d["x86_counts"].get(c, 0)
-        if s or x:
-            name = c.lower()
-            diffs.append(name if s == x else f"{name} {s}/{x}")
-    if diffs:
-        parts.append("cnt=" + ",".join(diffs))
-    if d["present_sparc"]:
-        parts.append("sparc-has=" + ",".join(
-            c.lower() for c in d["present_sparc"]))
-    if d["present_x86"]:
-        parts.append("x86-has=" + ",".join(
-            c.lower() for c in d["present_x86"]))
-    dev = f"dev={d['worst_deviation']:.3f}"
-    if d["worst_class"]:
-        dev += f"({d['worst_class'].lower()})"
-    parts.append(dev)
-    parts.append(f"unf={d['unroll_factor']:.2f}")
-    if d["loop_ratio_ok"] is not None:
-        parts.append("loop=" + ("ok" if d["loop_ratio_ok"] else "fail"))
-        parts.append(f"loopdev={d['loop_deviation']:.3f}")
-    return " ".join(parts)
+    return _CODEC.describe(code)
