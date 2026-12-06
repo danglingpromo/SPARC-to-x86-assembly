@@ -15,6 +15,8 @@ import pytest
 
 from f77port import numeric
 
+from .fortran import f77
+
 GFORTRAN = shutil.which("gfortran")
 needs_gfortran = pytest.mark.skipif(GFORTRAN is None, reason="needs gfortran")
 
@@ -23,38 +25,52 @@ FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 
 class TestSignatureInference:
     def test_reads_the_double_precision_arguments(self):
-        sig = numeric.parse_signature(
-            "      SUBROUTINE S(A, B)\n"
-            "      DOUBLE PRECISION A, B\n"
-            "      RETURN\n      END\n")
+        sig = numeric.parse_signature(f77("""
+            SUBROUTINE S(A, B)
+            DOUBLE PRECISION A, B
+            RETURN
+            END
+        """))
         assert [(a.name, a.kind) for a in sig.args] == [
             ("A", "real8"), ("B", "real8")]
 
     def test_real_and_integer_kept_apart(self):
-        sig = numeric.parse_signature(
-            "      SUBROUTINE S(X, N)\n"
-            "      REAL X\n      INTEGER N\n"
-            "      RETURN\n      END\n")
+        sig = numeric.parse_signature(f77("""
+            SUBROUTINE S(X, N)
+            REAL X
+            INTEGER N
+            RETURN
+            END
+        """))
         assert [(a.name, a.kind) for a in sig.args] == [
             ("X", "real"), ("N", "int")]
 
     def test_undeclared_argument_is_implicit_integer(self):
         """F77 default typing is I-N integer; saying so avoids a silent guess."""
-        sig = numeric.parse_signature(
-            "      SUBROUTINE S(N)\n      RETURN\n      END\n")
+        sig = numeric.parse_signature(f77("""
+            SUBROUTINE S(N)
+            RETURN
+            END
+        """))
         assert sig.args[0].kind == "int"
         assert any("implicit INTEGER" in n for n in sig.notes)
 
     def test_function_return_type_read(self):
-        sig = numeric.parse_signature(
-            "      DOUBLE PRECISION FUNCTION F(X)\n"
-            "      DOUBLE PRECISION X\n      F = X\n      END\n")
+        sig = numeric.parse_signature(f77("""
+            DOUBLE PRECISION FUNCTION F(X)
+            DOUBLE PRECISION X
+            F = X
+            END
+        """))
         assert sig.name == "F"
         assert sig.result == "real8"
 
     def test_subroutine_result(self):
-        sig = numeric.parse_signature(
-            "      SUBROUTINE S(A)\n      RETURN\n      END\n")
+        sig = numeric.parse_signature(f77("""
+            SUBROUTINE S(A)
+            RETURN
+            END
+        """))
         assert sig.result == "subroutine"
 
     @pytest.mark.parametrize("decl,expect", [
@@ -65,32 +81,45 @@ class TestSignatureInference:
         ("      DIMENSION A(*)\n", ("1", "3", "N")),
     ])
     def test_array_bounds(self, decl, expect):
-        sig = numeric.parse_signature(
-            "      SUBROUTINE S(A, N)\n      INTEGER N\n" + decl
-            + "      RETURN\n      END\n")
+        sig = numeric.parse_signature(f77("""
+            SUBROUTINE S(A, N)
+            INTEGER N
+            """ + decl.strip() + """
+            RETURN
+            END
+        """))
         a = sig.args[0]
         assert a.is_array
         assert (a.lower, a.upper, a.extent_name) == expect
 
     def test_assumed_size_binds_to_the_integer_argument(self):
         """``S(*)`` states no extent; the INTEGER argument carries it."""
-        sig = numeric.parse_signature(
-            "      SUBROUTINE S(N, A)\n      INTEGER N\n      REAL A(*)\n"
-            "      RETURN\n      END\n")
+        sig = numeric.parse_signature(f77("""
+            SUBROUTINE S(N, A)
+            INTEGER N
+            REAL A(*)
+            RETURN
+            END
+        """))
         assert sig.args[1].is_array
         assert sig.args[1].extent_name == "N"
         assert any("assumed-size" in n for n in sig.notes)
 
     def test_dimension_statement_does_not_retype_its_variable(self):
         """``DIMENSION A(N)`` mentions N without making it REAL."""
-        sig = numeric.parse_signature(
-            "      SUBROUTINE S(N, A)\n      DIMENSION A(N)\n"
-            "      RETURN\n      END\n")
+        sig = numeric.parse_signature(f77("""
+            SUBROUTINE S(N, A)
+            DIMENSION A(N)
+            RETURN
+            END
+        """))
         assert sig.args[0].kind == "int"
 
     def test_missing_routine_raises(self):
         with pytest.raises(numeric.NumericError, match="no SUBROUTINE"):
-            numeric.parse_signature("C     just a comment\n")
+            numeric.parse_signature(f77("""
+            C     just a comment
+        """))
 
 
 class TestDriverGeneration:
@@ -98,50 +127,70 @@ class TestDriverGeneration:
         return numeric.parse_signature(text)
 
     def test_declares_every_argument(self):
-        driver = numeric.generate_driver(self._sig(
-            "      SUBROUTINE S(A, N)\n      REAL A\n      INTEGER N\n"
-            "      RETURN\n      END\n"))
+        driver = numeric.generate_driver(self._sig(f77("""
+            SUBROUTINE S(A, N)
+            REAL A
+            INTEGER N
+            RETURN
+            END
+        """)))
         assert "      REAL A" in driver
         assert "      INTEGER N" in driver
 
     def test_calls_with_all_arguments_in_order(self):
-        driver = numeric.generate_driver(self._sig(
-            "      SUBROUTINE S(A, B)\n      REAL A, B\n      RETURN\n"
-            "      END\n"))
+        driver = numeric.generate_driver(self._sig(f77("""
+            SUBROUTINE S(A, B)
+            REAL A, B
+            RETURN
+            END
+        """)))
         assert "CALL S(A, B)" in driver
 
     def test_each_do_loop_has_a_distinct_label(self):
         """Two DO loops sharing a label is a compile error in F77."""
-        driver = numeric.generate_driver(self._sig(
-            "      SUBROUTINE S(A, B)\n      REAL A(*), B(*)\n"
-            "      RETURN\n      END\n"))
+        driver = numeric.generate_driver(self._sig(f77("""
+            SUBROUTINE S(A, B)
+            REAL A(*), B(*)
+            RETURN
+            END
+        """)))
         labels = [ln.split("DO ")[1].split()[0] for ln in driver.splitlines()
                   if ln.strip().startswith("DO ")]
         assert len(labels) == len(set(labels))
 
     def test_selector_argument_gets_negative_zero_and_positive(self):
         """IF (K) a,b,c needs all three signs to reach every branch."""
-        driver = numeric.generate_driver(self._sig(
-            "      SUBROUTINE S(K)\n      INTEGER K\n      RETURN\n"
-            "      END\n"))
+        driver = numeric.generate_driver(self._sig(f77("""
+            SUBROUTINE S(K)
+            INTEGER K
+            RETURN
+            END
+        """)))
         values = [ln.split("=")[1].strip() for ln in driver.splitlines()
                   if ln.strip().startswith("K =")]
         assert "-1" in values and "0" in values and "1" in values
 
     def test_extent_argument_is_not_overwritten_by_a_selector_value(self):
         """N sizes the array, so a selector value would index out of bounds."""
-        driver = numeric.generate_driver(self._sig(
-            "      SUBROUTINE S(N, A)\n      INTEGER N\n      REAL A(*)\n"
-            "      RETURN\n      END\n"))
+        driver = numeric.generate_driver(self._sig(f77("""
+            SUBROUTINE S(N, A)
+            INTEGER N
+            REAL A(*)
+            RETURN
+            END
+        """)))
         for line in driver.splitlines():
             if line.strip().startswith("N ="):
                 assert line.split("=")[1].strip() == "3"
 
     def test_results_printed_at_seventeen_digits(self):
         """17 significant digits is the minimum that distinguishes two doubles."""
-        driver = numeric.generate_driver(self._sig(
-            "      DOUBLE PRECISION FUNCTION F(X)\n"
-            "      DOUBLE PRECISION X\n      F = X\n      END\n"))
+        driver = numeric.generate_driver(self._sig(f77("""
+            DOUBLE PRECISION FUNCTION F(X)
+            DOUBLE PRECISION X
+            F = X
+            END
+        """)))
         assert "E27.17" in driver
 
 
@@ -241,11 +290,12 @@ class TestEndToEnd:
     def test_contracting_fma_changes_the_numbers(self, tmp_path):
         """Proof the probe detects what the assembly check can only suspect."""
         src = tmp_path / "fma.f"
-        src.write_text(
-            "      DOUBLE PRECISION FUNCTION P(A, B, C)\n"
-            "      DOUBLE PRECISION A, B, C\n"
-            "      P = A*B + C\n"
-            "      END\n")
+        src.write_text(f77("""
+            DOUBLE PRECISION FUNCTION P(A, B, C)
+            DOUBLE PRECISION A, B, C
+            P = A*B + C
+            END
+        """))
         sig = numeric.parse_signature(src.read_text())
         driver = numeric.generate_driver(sig)
         # -ffp-contract=fast may fuse the multiply-add into one rounding.
