@@ -281,24 +281,12 @@ def insert_mxcsr_guard(lines: list[Line]) -> GuardResult:
                     f"{name}: makes calls but has no frame pointer; "
                     f"MXCSR guard not inserted (rebuild with -fno-omit-frame-pointer)")
             else:
-                # Leaf: no frame pointer, so every frame-relative offset in the
-                # body is expressed relative to %rsp. Reserving guard space by
-                # `subq $16, %rsp` shifts all of them and silently corrupts
-                # stack-passed arguments and spilled locals -- measured as a
-                # library object that linked cleanly, ran, and returned 0.0
-                # where the plain build returned 2.65625.
-                #
-                # Do not move %rsp at all. Use the red zone instead: the 128
-                # bytes below %rsp that no signal handler, interrupt or call may
-                # touch, guaranteed by the x86-64 ABI for exactly this purpose.
-                # A leaf function makes no calls by definition, so the red zone
-                # is stable for the whole body.
-                #
-                # The compiler cannot have used it: with -O1/-O2 and an
-                # omitted frame pointer, gcc emits no negative %rsp offsets
-                # (those only appear after a `subq`). Verified on the test
-                # corpus; if one ever appears we detect it and decline below
-                # rather than corrupt it.
+                # Leaf: no frame pointer, so frame-relative offsets are
+                # %rsp-based. Moving %rsp would shift them all and corrupt
+                # stack arguments, so use the ABI red zone instead -- stable
+                # for the whole body because a leaf makes no calls. gcc emits
+                # no negative %rsp offsets here; if one appears we decline
+                # below rather than corrupt it.
                 neg = [o.strip() for b in body
                        if b.kind is Kind.INSTR for o in b.operands
                        if o.strip().startswith("-") and o.strip().endswith("(%rsp)")]
@@ -494,17 +482,11 @@ def verify(text_lines: list[str]) -> VerifyResult:
     if saves and restores == 0:
         problems.append("guards inserted but never restored")
 
-    # 3. THE guard invariant: it must never move %rsp.
-    #
-    # The save/restore slots are addressed from %rbp precisely so that they stay
-    # reachable regardless of what the compiler does with the stack. A guard that
-    # adjusts %rsp instead shifts every %rsp-relative offset the compiler
-    # emitted -- stack-passed arguments, spills, outgoing call slots -- and
-    # silently corrupts them. That produced a library object that linked
-    # cleanly, ran, and returned 0.0 instead of 2.65625.
-    #
-    # This is cheap to check and impossible to get wrong at runtime, so check it
-    # statically rather than trusting the emitter.
+    # 3. The guard must never move %rsp. Slots are %rbp-addressed so they stay
+    # reachable whatever the compiler does with the stack; a guard that adjusts
+    # %rsp shifts every %rsp-relative offset and silently corrupts stack
+    # arguments and spills. Cheap to check statically, so do not trust the
+    # emitter.
     for i, (m, ops) in enumerate(instr):
         if m not in ("subq", "sub", "addq", "add"):
             continue
@@ -541,15 +523,11 @@ def verify(text_lines: list[str]) -> VerifyResult:
                     f"line {ln.lineno}: guard slot {op} is outside the red "
                     f"zone (-128..-1) and may be clobbered")
 
-    # count rets that are not preceded by a restore within the previous 4 instrs
-    #
-    # The check must be per-function. Once *any* function carries a guard, a
-    # global "saves > 0" test demands a restore before every `ret` in the file,
-    # including functions that were deliberately left unguarded (leaf functions
-    # with no frame pointer at all). That reported six spurious failures the
-    # moment the leaf path started declining to insert a guard. A symbol
-    # definition -- a label in column 0 that is not a local .L label -- starts a
-    # new function and resets the state.
+    # Count rets not preceded by a restore within the previous 4 instructions.
+    # Per-function, not global: once any function carries a guard, a global
+    # "saves > 0" test demands a restore before every ret in the file,
+    # including deliberately unguarded leaves. A symbol definition -- a label
+    # in column 0 that is not a local .L label -- starts a new function.
     fn_guarded = False
     idx = -1
     for ln in lines:
@@ -590,6 +568,45 @@ class NormalizeResult:
     verify: VerifyResult | None = None
     unsupported: str | None = None
     notes: list[str] = field(default_factory=list)
+    #: The intensity level that produced this result, for the report.
+    level: str = ""
+
+
+#: Normalization intensity, in the spirit of ``-O`` levels: each step applies
+#: more transformations and carries more risk of changing behaviour in a way
+#: the verify gate cannot see.
+#:
+#: ``safe`` (default) is purely mechanical: split FMAs (SPARC has none, so the
+#: fused rounding is wrong) and insert the MXCSR guard (SPARC has no FTZ/DAZ).
+#: ``aggressive`` also redirects libm calls to the Sun-compatible shims, which
+#: changes which implementation computes a transcendental -- opt-in, because it
+#: trades bit-identity for behavioural identity and only the numeric probe can
+#: say whether the trade was worth it. ``experimental`` is reserved for
+#: transformations that rewrite arithmetic rather than repair it.
+LEVELS = ("safe", "aggressive", "experimental")
+
+#: What each level turns on, as data so the CLI help and the code cannot
+#: disagree about what "aggressive" means.
+LEVEL_OPTIONS = {
+    "safe": dict(expand_fmas=True, add_guard=True, shim_calls=False),
+    "aggressive": dict(expand_fmas=True, add_guard=True, shim_calls=True),
+    "experimental": dict(expand_fmas=True, add_guard=True, shim_calls=True),
+}
+
+
+def options_for(level: str) -> dict[str, bool]:
+    """Transformation switches for an intensity level.
+
+    Raises ``ValueError`` on an unknown level rather than falling back to the
+    default: a typo that silently produced the safe set would look like the
+    aggressive run the caller asked for.
+    """
+    try:
+        return dict(LEVEL_OPTIONS[level])
+    except KeyError:
+        raise ValueError(
+            f"unknown intensity {level!r}; choose from {', '.join(LEVELS)}"
+        ) from None
 
 
 def already_guarded(lines: list[Line]) -> bool:
@@ -610,10 +627,22 @@ def already_guarded(lines: list[Line]) -> bool:
 
 def normalize(x86_text: str, *, expand_fmas: bool = True,
               add_guard: bool = True, shim_calls: bool = False,
-              check: bool = True) -> NormalizeResult:
-    """Apply all requested transformations to an x86-64 AT&T assembly listing."""
+              check: bool = True, level: str = "") -> NormalizeResult:
+    """Apply the requested transformations to an x86-64 AT&T assembly listing.
+
+    ``level`` selects a preset from :data:`LEVEL_OPTIONS` and overrides the
+    individual switches. Passing both is a caller error: the explicit switches
+    would be silently ignored, which is the kind of quiet mismatch this tool
+    exists to catch.
+    """
+    if level:
+        opts = options_for(level)
+        expand_fmas = opts["expand_fmas"]
+        add_guard = opts["add_guard"]
+        shim_calls = opts["shim_calls"]
+
     lines = asmparse.parse(x86_text, X86)
-    res = NormalizeResult(text=x86_text)
+    res = NormalizeResult(text=x86_text, level=level or "safe")
 
     # Re-running over already-normalized output must not stack a second guard.
     if add_guard and already_guarded(lines):

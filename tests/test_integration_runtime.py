@@ -25,56 +25,17 @@ needs_gfortran = pytest.mark.skipif(GFORTRAN is None,
                                     reason="gfortran not available")
 
 #: Two epilogue styles at once: a real loop (has locals) and a leaf.
-C_SRC = r"""
-#include <math.h>
-double loop_sum(const double *x, int n, double s) {
-    double a = 0.0;
-    for (int i = 0; i < n; i++) a = a + x[i]*s;
-    return a;
-}
-double with_tc(double v) { return exp(v) + sin(v); }
-double leaf(double a) { return a * 2.0 + 1.0; }
-"""
+FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 
-RUN_SRC = r"""
-#include <stdio.h>
-#include <string.h>
-#include <stdint.h>
-extern double loop_sum(const double*, int, double);
-extern double with_tc(double);
-extern double leaf(double);
-int main(void) {
-    double x[4] = {1,2,3,4};
-    printf("%.17g\n", loop_sum(x,4,0.5));
-    printf("%.17g\n", leaf(3.0));
-    printf("%.17g\n", with_tc(1.0));
-    /* Compare by bits: main() runs with the default MXCSR, but a floating
-       comparison of a denormal against 0.0 is the thing under test. */
-    volatile double t = 1e-310;
-    double d[1] = {t};
-    double den = loop_sum(d,1,1.0);
-    uint64_t bits; memcpy(&bits, &den, sizeof bits);
-    int is_den = ((bits >> 52) & 0x7ff) == 0 && (bits & ((1ULL<<52)-1)) != 0;
-    printf("%d\n", is_den);
-    return 0;
-}
-"""
 
-MANY_F = """\
-      SUBROUTINE MANY(A,B,C,D,E,F,G,H,R)
-      REAL A,B,C,D,E,F,G,H,R
-      R = (A*B + C*D) + (E*F + G*H)
-      RETURN
-      END
-"""
+def _fixture(name: str) -> str:
+    return (FIXTURES / name).read_text()
 
-MANY_MAIN_F = """\
-      PROGRAM M
-      REAL Y
-      CALL MANY(1.,2.,3.,4.,5.,6.,7.,8.,Y)
-      WRITE(*,'(F8.2)') Y
-      END
-"""
+
+C_SRC = _fixture("loop_sum.c")
+RUN_SRC = _fixture("run_main.c")
+MANY_F = _fixture("many.f")
+MANY_MAIN_F = _fixture("many_main.f")
 
 
 def run(*cmd, cwd=None, check=True):

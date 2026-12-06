@@ -21,3 +21,10 @@ tests/fixtures/trouble_sub.f
 *.numprobe.f
 *.numprobe.sparc.txt
 *.numprobe
+
+# Stray build artifacts from the old naming scheme. The tool writes
+# NAME.new.x86.s beside the source; anything else in the repo root is a
+# leftover from a manual run and must not be committed.
+/*.f77port.s
+/*.sparc.x86.s
+/*.new.x86.s

@@ -7,6 +7,7 @@ a style preference.
 
 from __future__ import annotations
 
+import pathlib
 import re
 from types import SimpleNamespace
 
@@ -15,34 +16,15 @@ import pytest
 from f77port import asmparse, compare
 from f77port.asmparse import Kind, SPARC, X86
 
-SPARC_OK = """\
-\t.file\t"sample.f"
-\t.text
-\t.globl\tsample_
-sample_:
-\tsave\t%sp, -112, %sp
-\tld\t[%fp-20], %f2
-\tld\t[%fp-24], %f4
-\tfmuls\t%f2, %f4, %f6
-\tfadds\t%f6, %f8, %f10
-\tst\t%f10, [%fp-28]
-\tret
-\trst
-"""
+FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 
-X86_OK = """\
-sample_:
-\tpushq\t%rbp
-\tmovq\t%rsp, %rbp
-\tmovss\t-4(%rbp), %xmm0
-\tmovss\t-8(%rbp), %xmm1
-\tmulss\t%xmm1, %xmm0
-\taddss\t%xmm2, %xmm0
-\tmovss\t%xmm0, -12(%rbp)
-\tpopq\t%rbp
-\tret
-"""
 
+def _fixture(name: str) -> str:
+    return (FIXTURES / name).read_text()
+
+
+SPARC_OK = _fixture("compare_ok.sparc.s")
+X86_OK = _fixture("compare_ok.x86.s")
 LEAKY_X86 = X86_OK.replace(
     "\tmulss\t%xmm1, %xmm0\n",
     "\tmulss\t%xmm1, %xmm0\n\tvfmadd231ss\t%xmm3, %xmm4, %xmm0\n")

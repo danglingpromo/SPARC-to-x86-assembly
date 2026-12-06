@@ -21,13 +21,28 @@ f77port = "f77port.cli:main"
 dev = ["pytest>=7", "pytest-cov>=5"]
 
 [tool.pytest.ini_options]
+# All pytest configuration lives here. There is deliberately no pytest.ini,
+# setup.cfg or tox.ini: a second config file silently wins over this one, and
+# the two then disagree about coverage and markers.
+minversion = "7.0"
 testpaths = ["tests"]
 # Keep the suite fast enough to run on every edit; test_budget asserts the
 # ceiling. A hanging test is worse than a slow one, so there is a hard timeout.
-addopts = "-q --strict-markers --cov=f77port --cov-report=term-missing --cov-fail-under=90"
+addopts = [
+    "-q",
+    "--strict-markers",
+    "--strict-config",
+    "--cov=f77port",
+    "--cov-report=term-missing",
+    "--cov-fail-under=90",
+]
 markers = [
     "integration: needs a native gcc/gfortran to compile and run",
 ]
+filterwarnings = [
+    "error::DeprecationWarning:f77port.*",
+]
+xfail_strict = true
 
 [tool.setuptools]
 packages = ["f77port"]

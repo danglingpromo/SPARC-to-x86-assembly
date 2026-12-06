@@ -214,3 +214,41 @@ class TestShims:
         assert "call\t__f77port_exp" in text
         assert "call\tprintf@PLT" in text
         assert res.rewritten == {"exp": 1}
+
+
+class TestIntensityLevels:
+    """Normalization intensity, in the spirit of -O levels.
+
+    Each step applies more transformations and carries more risk. 'safe' is
+    purely mechanical: split FMAs and insert the guard, neither of which
+    guesses. 'aggressive' also redirects libm calls to the Sun-compatible
+    shims, which changes which implementation computes a transcendental.
+    """
+
+    def test_safe_is_the_default(self):
+        r = normalize.normalize("\tmovss\t(%rdi), %xmm0\n\tret\n")
+        assert r.level == "safe"
+        assert r.shims is None
+
+    def test_aggressive_enables_shims(self):
+        r = normalize.normalize("\tmovss\t(%rdi), %xmm0\n\tret\n",
+                                level="aggressive")
+        assert r.level == "aggressive"
+        assert r.shims is not None
+
+    def test_aggressive_redirects_a_libm_call(self):
+        src = "\tcall\tsin\n\tret\n"
+        safe = normalize.normalize(src, level="safe")
+        aggr = normalize.normalize(src, level="aggressive")
+        assert "call\tsin" in safe.text
+        assert "__f77port_sin" in aggr.text
+        assert aggr.shims.rewritten == {"sin": 1}
+
+    def test_unknown_level_is_an_error(self):
+        with pytest.raises(ValueError, match="unknown intensity"):
+            normalize.normalize("\tret\n", level="turbo")
+
+    def test_options_for_returns_a_copy(self):
+        opts = normalize.options_for("safe")
+        opts["shim_calls"] = True
+        assert normalize.options_for("safe")["shim_calls"] is False

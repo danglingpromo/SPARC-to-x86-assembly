@@ -224,17 +224,12 @@ def classify_x86(mnemonic: str, operands: list[str]) -> OpClass:
     if core.endswith(("pd", "ps")) and core.startswith("cvt"):
         return OpClass.PACKED
 
-    # ABS and NEG have no dedicated x86 SSE instruction: gcc emits bit-masking
-    # with SSE registers instead.  SPARC has real fabs*/fneg* instructions, so
-    # classifying the x86 form as INT made the sides disagree on a pair of
-    # operations that cannot affect rounding at all.
-    #
-    # The masks gcc uses live in .rodata and are *loaded*, not immediates
-    # ("andps .LC0(%rip), %xmm0"), so the instruction line alone cannot tell
-    # abs from an arbitrary bitwise and.  Operand-less classification is the
-    # only sound option.  This is safe: gcc only emits SSE andps/xorps directly
-    # on FP values for the sign-mask idioms, and any genuine SIMD loop has
-    # already been caught by the PACKED branch above.
+    # ABS/NEG have no dedicated x86 SSE instruction; gcc bit-masks instead.
+    # SPARC has real fabs*/fneg*, so classifying the x86 form as INT made the
+    # sides disagree on operations that cannot affect rounding. The masks are
+    # loaded from .rodata, not immediates, so the line alone cannot tell abs
+    # from an arbitrary bitwise and -- operand-less classification is the only
+    # sound option, and any genuine SIMD loop is caught by PACKED above.
     #   ABS: andps/andpd with the sign bit cleared
     #   NEG: xorps/xorpd with the sign bit toggled
     if core in ("andps", "andpd"):

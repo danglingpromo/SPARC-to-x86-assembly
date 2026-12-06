@@ -561,17 +561,12 @@ def cmd_pair(args: argparse.Namespace) -> int:
     rep = compare.build_report(sparc_asm.read_text(), out_asm.read_text())
     print(rep.render())
 
-    # The comparison verdict must gate the write. It used to be printed and then
-    # ignored: a FAIL on the SPARC side still produced a .new.x86.o, so the
-    # caller ended up with a valid-looking object that had never been checked
-    # against anything. That is the worst possible outcome -- the artifact
-    # exists, the exit code is non-zero, and it is easy to pick up the object
-    # and ignore the code.
-    #
-    # The gate is Report.ok, not the class shares: two compilers may emit quite
-    # different arithmetic sequences for the same IEEE computation, so a share
-    # deviation is the optimiser's personality rather than a defect. What is
-    # checked here is categorical -- no variance op, and two real listings.
+    # The verdict gates the write. It used to be printed and then ignored, so a
+    # FAIL still produced a .new.x86.o -- a valid-looking object that had never
+    # been checked. The gate is Report.ok, not the class shares: two compilers
+    # may emit different sequences for the same IEEE computation, so a share
+    # deviation is the optimiser's personality. What is checked is categorical:
+    # no variance op, and two real listings.
     if not rep.ok:
         print(f"\n{PROG}: comparison failed; normalized output NOT written:",
               file=sys.stderr)
@@ -744,6 +739,7 @@ def _improve_one(directory: pathlib.Path, name: str, cfg: dict,
             # has no reason to know about a flag added later, and a missing
             # attribute should mean "off", not an AttributeError.
             rebuild_x86=getattr(args, "rebuild_x86", False),
+            level=getattr(args, "level", "safe"),
             write=True)
     except sets_mod.SetError as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
@@ -1071,6 +1067,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             # has no reason to know about a flag added later, and a missing
             # attribute should mean "off", not an AttributeError.
             rebuild_x86=getattr(args, "rebuild_x86", False),
+            level=getattr(args, "level", "safe"),
             write=not args.dry_run,
         )
     except sets_mod.SetError as exc:
@@ -1385,6 +1382,14 @@ outputs:
                     help="Fortran compiler for NAME.x86.f (default: config/gfortran)")
     sp.add_argument("--extra", nargs="*", metavar="FLAG",
                     help="extra compiler flags inserted before -S")
+    sp.add_argument("--level", choices=("safe", "aggressive", "experimental"),
+                    default="safe",
+                    help="normalization intensity, like -O levels: 'safe' "
+                         "(default) splits FMAs and inserts the MXCSR guard; "
+                         "'aggressive' also redirects libm calls to the "
+                         "Sun-compatible shims, trading bit-identity for "
+                         "behavioural identity -- confirm with 'f77port "
+                         "numeric'")
     sp.add_argument("--compile", action="store_true",
                     help="also assemble NAME.new.x86.s into NAME.new.x86.o")
     sp.add_argument("--dry-run", action="store_true",
@@ -1541,6 +1546,14 @@ outputs:
                          "current flags instead of reusing the existing "
                          "listing; without this a flag change has no effect "
                          "on the x86 side")
+    sp.add_argument("--level", choices=("safe", "aggressive", "experimental"),
+                    default="safe",
+                    help="normalization intensity, like -O levels: 'safe' "
+                         "(default) splits FMAs and inserts the MXCSR guard; "
+                         "'aggressive' also redirects libm calls to the "
+                         "Sun-compatible shims, trading bit-identity for "
+                         "behavioural identity -- confirm with 'f77port "
+                         "numeric'")
     sp.add_argument("--fast", action="store_true",
                     help="use the performance flag mapping")
     sp.add_argument("--cases", type=int, default=0, metavar="N",

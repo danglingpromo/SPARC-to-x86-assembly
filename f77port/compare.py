@@ -860,21 +860,14 @@ def build_report(sparc_text: str, x86_text: str) -> Report:
     else:
         empty_side = ""
 
-    # A mis-supplied file still parses into *some* instructions, they are simply
-    # all unrecognised (OTHER). Re-parsing each side as the opposite dialect
-    # answers the only question worth asking: would this file have made sense
-    # the other way round? If so, say so -- that is a one-second fix, whereas
-    # the ratio report would send the reader hunting for a rounding bug.
-    # A build log has no instructions at all, so it must be detected before the
-    # emptiness verdict: "unparsed=both" is true but unhelpful, whereas
-    # "build-log=both" says what to go and fix.
-    #
-    # Gated on the side not being a listing. A wrapper that echoes its command
-    # into the same file as the listing leaves two log-shaped lines above 50
-    # real instructions; the listing parses fine and is the actual input, so
-    # calling it a build log contradicts the op counts printed beside it
-    # (first=build-cmd, sp=53) and sends the reader after the wrong problem.
-    # The successful parse wins over the heuristic.
+    # A mis-supplied file still parses into instructions, all unrecognised.
+    # Re-parsing each side as the opposite dialect answers whether the file
+    # would have made sense the other way round -- a one-second fix, where the
+    # ratio report sends the reader hunting for a rounding bug. Build logs have
+    # no instructions at all, so they are detected before the emptiness verdict.
+    # Gated on the side not being a listing: a wrapper that echoes its command
+    # above 50 real instructions leaves a file that parses fine, and calling it
+    # a build log would contradict the op counts printed beside it.
     build_log = ""
     s_log = _looks_like_build_log(s_lines) and not sh.has_listing_structure
     x_log = _looks_like_build_log(x_lines) and not xh.has_listing_structure

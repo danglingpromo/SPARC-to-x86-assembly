@@ -414,6 +414,7 @@ def analyze(directory: pathlib.Path | str,
             extra_flags: list[str] | None = None,
             compile_object: bool = False,
             rebuild_x86: bool = False,
+            level: str = "safe",
             write: bool = True) -> AnalysisResult:
     """Locate, compare and normalize one set. Never destroys input files."""
     files = discover(directory, name)
@@ -516,7 +517,8 @@ def analyze(directory: pathlib.Path | str,
                               expand_fmas=True,
                               add_guard=True,
                               shim_calls=False,
-                              check=True)
+                              check=True,
+                              level=level)
     res.normalize_result = norm
 
     if norm.unsupported:
@@ -568,16 +570,11 @@ def analyze(directory: pathlib.Path | str,
 
     # --- 5. write outputs ----------------------------------------------
     #
-    # The verdict must be decided *before* anything is written. It used to be
-    # computed after the write, so a FAIL still produced a .new.x86.s and a
-    # .new.x86.o: the caller got a valid-looking object that had never been
-    # checked against anything, next to a non-zero exit code. That is the worst
-    # combination -- the artifact exists and it is easy to pick it up and ignore
-    # the code.
-    #
-    # One definition of success lives on the Report, so this cannot drift from
-    # what the CLI prints: a trusted loop-body check that fails is a FAIL even
-    # when the whole-file ratios pass.
+    # The verdict is decided before anything is written. Computing it after the
+    # write meant a FAIL still produced a .new.x86.s and .new.x86.o: a
+    # valid-looking object that had never been checked, next to a non-zero exit
+    # code. Success is defined once on the Report so this cannot drift from
+    # what the CLI prints.
     res.verdict = "PASS" if res.report.ok else "FAIL"
     if res.verdict != "PASS":
         if res.report.empty:
