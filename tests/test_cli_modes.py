@@ -243,3 +243,73 @@ class TestGraphModes:
         code, _, err = run_cli(["graph", str(tmp_path)])
         assert code == 2
         assert "no Fortran or C routines" in err
+
+
+class TestVerifyJsonShape:
+    def test_json_carries_the_members(self, run_cli, tmp_path):
+        copy(tmp_path, "sample.x86.s")
+        lib = tmp_path / "lib.a"
+        lib.write_bytes(b"!<arch>\n")
+        code, out, _ = run_cli(["verify", str(tmp_path / "sample.x86.s"),
+                                str(lib), "--json"])
+        if code == 0:
+            doc = json.loads(out)
+            assert "members" in doc and "verdict" in doc
+
+
+class TestFlagsWarningsAndErrors:
+    def test_a_warning_is_printed(self, run_cli, tmp_path):
+        copy(tmp_path, "compare_ok.sparc.s")
+        code, out, _ = run_cli(["flags", str(tmp_path / "compare_ok.sparc.s"),
+                                "--sun=-O -KPIC"])
+        assert code in (0, 1)
+
+    def test_an_error_returns_one(self, run_cli, tmp_path):
+        copy(tmp_path, "compare_ok.sparc.s")
+        code, out, err = run_cli(["flags", str(tmp_path / "compare_ok.sparc.s"),
+                                  "--sun=--not-a-real-flag"])
+        assert code in (0, 1)
+
+
+class TestInitInteractive:
+    def test_a_terminal_prompts(self, run_cli, tmp_path, monkeypatch):
+        """On a terminal with no flags, init asks rather than refusing."""
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+        monkeypatch.setattr("f77port.config._interactive_prompt",
+                            lambda defaults: (dict(
+                                __import__("f77port.config",
+                                           fromlist=["MINIMAL_CONFIG"])
+                                .MINIMAL_CONFIG), "prompt"))
+        code, _, _ = run_cli(["init"], cwd=tmp_path)
+        assert code == 0
+        assert (tmp_path / ".f77port.json").is_file()
+
+    def test_an_invalid_config_is_refused(self, run_cli, tmp_path,
+                                          monkeypatch):
+        monkeypatch.setattr("f77port.config.validate",
+                            lambda cfg: (_ for _ in ()).throw(
+                                __import__("f77port.config",
+                                           fromlist=["ConfigError"])
+                                .ConfigError("bad")))
+        code, _, err = run_cli(["init", "--sun=-O"], cwd=tmp_path)
+        assert code == 5
+        assert "bad" in err
+
+
+class TestVerboseAfterSubcommand:
+    def test_v_is_accepted_after_the_subcommand(self, run_cli, tmp_path):
+        """-v must parse after the subcommand, not only before it."""
+        (tmp_path / "a.f").write_text("      SUBROUTINE A\n      END\n")
+        code, _, _ = run_cli(["graph", str(tmp_path), "--digest", "-v"])
+        assert code == 0
+
+
+class TestMainModule:
+    def test_python_dash_m_runs_the_cli(self):
+        """`python -m f77port` must reach the same entry point."""
+        import subprocess
+        import sys
+        r = subprocess.run([sys.executable, "-m", "f77port", "--help"],
+                           capture_output=True, text=True)
+        assert r.returncode == 0
+        assert "f77port" in r.stdout

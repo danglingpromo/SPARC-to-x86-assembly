@@ -181,3 +181,116 @@ class TestGraphConfigBranches:
                                 "--limit", "2", "--digest"])
         assert code == 0
         assert "files=2" in out
+
+
+class TestBuildLibBranches:
+    """The build paths that only a real toolchain reaches."""
+
+    def _src(self, tmp_path, name="a.f"):
+        d = tmp_path / "src"
+        d.mkdir(exist_ok=True)
+        shutil.copy(FIXTURES / "addone.f", d / name)
+        return d
+
+    def test_a_broken_config_is_refused(self, run_cli, tmp_path):
+        d = self._src(tmp_path)
+        bad = tmp_path / "bad.json"
+        bad.write_text("{ not json")
+        code, _, err = run_cli(["build-lib", str(d), "--config", str(bad)])
+        assert code == 5
+
+    @needs_gcc
+    def test_verbose_prints_the_command(self, run_cli, tmp_path):
+        d = self._src(tmp_path)
+        code, out, _ = run_cli(["build-lib", str(d), "--sun=-O", "-v"])
+        assert code == 0
+        assert "gfortran" in out or "f77" in out
+
+    @needs_gcc
+    def test_a_c_source_is_compiled(self, run_cli, tmp_path):
+        d = self._src(tmp_path)
+        (d / "helper.c").write_text("int helper(int v) { return v; }\n")
+        code, out, _ = run_cli(["build-lib", str(d), "--sun=-O"])
+        assert code == 0
+        assert "compiled (C)" in out
+
+    @needs_gcc
+    def test_an_existing_archive_is_replaced(self, run_cli, tmp_path):
+        d = self._src(tmp_path)
+        (d / "libdemo.a").write_bytes(b"stale")
+        code, _, _ = run_cli(["build-lib", str(d), "--sun=-O",
+                              "--name", "demo"])
+        assert code == 0
+        assert (d / "libdemo.a").read_bytes() != b"stale"
+
+    @needs_gcc
+    def test_a_failing_fortran_build_returns_one(self, run_cli, tmp_path):
+        d = tmp_path / "src"
+        d.mkdir()
+        (d / "bad.f").write_text("      THIS IS NOT FORTRAN\n")
+        code, _, err = run_cli(["build-lib", str(d), "--sun=-O"])
+        assert code == 1
+        assert "build failed" in err
+
+    @needs_gcc
+    def test_a_failing_c_build_returns_one(self, run_cli, tmp_path):
+        d = self._src(tmp_path)
+        (d / "bad.c").write_text("this is not C\n")
+        code, _, err = run_cli(["build-lib", str(d), "--sun=-O"])
+        assert code == 1
+        assert "build failed" in err
+
+
+class TestBuildLibArFailure:
+    @needs_gcc
+    def test_an_ar_failure_returns_one(self, run_cli, tmp_path, monkeypatch):
+        """ar is a separate program; it can fail on its own."""
+        d = tmp_path / "src"
+        d.mkdir()
+        shutil.copy(FIXTURES / "addone.f", d / "a.f")
+        import subprocess as sp
+        real = sp.run
+
+        def fake(cmd, *a, **k):
+            if cmd and cmd[0].endswith("ar"):
+                return sp.CompletedProcess(cmd, 1, "", "ar: cannot write")
+            return real(cmd, *a, **k)
+
+        monkeypatch.setattr("f77port.commands.build_lib.subprocess.run", fake)
+        code, _, err = run_cli(["build-lib", str(d), "--sun=-O"])
+        assert code == 1
+        assert "ar failed" in err
+
+
+class TestBuildLibVerbose:
+    @needs_gcc
+    def test_verbose_prints_the_c_command(self, run_cli, tmp_path):
+        d = tmp_path / "src"
+        d.mkdir()
+        shutil.copy(FIXTURES / "addone.f", d / "a.f")
+        (d / "helper.c").write_text("int helper(int v) { return v; }\n")
+        code, out, _ = run_cli(["build-lib", str(d), "--sun=-O", "-v"])
+        assert code == 0
+        assert "gcc" in out
+
+    @needs_gcc
+    def test_a_warning_on_stderr_is_shown_when_verbose(self, run_cli, tmp_path,
+                                                       monkeypatch):
+        """A compiler warning is not a failure, but -v must surface it."""
+        d = tmp_path / "src"
+        d.mkdir()
+        shutil.copy(FIXTURES / "addone.f", d / "a.f")
+        import subprocess as sp
+        real = sp.run
+
+        def fake(cmd, *a, **k):
+            r = real(cmd, *a, **k)
+            if cmd and cmd[0].endswith(("gfortran", "f77")) and "-c" in cmd:
+                return sp.CompletedProcess(cmd, 0, r.stdout,
+                                           "warning: something odd")
+            return r
+
+        monkeypatch.setattr("f77port.commands.build_lib.subprocess.run", fake)
+        code, _, err = run_cli(["build-lib", str(d), "--sun=-O", "-v"])
+        assert code == 0
+        assert "warning: something odd" in err
