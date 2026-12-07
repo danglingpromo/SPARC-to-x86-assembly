@@ -12,31 +12,18 @@ instruction classified as OTHER and a good Solaris listing reported as
 
 from __future__ import annotations
 
+import pathlib
+
 import pytest
 
 from f77port import asmparse, compare
 from f77port.asmparse import Kind
 
-DIS = """\
-.disassembly
-.text
-trouble_:
-0x00000000:       9de3bfa0   save       %sp, -96, %sp
-0x00000004:       a10c2001   sll        %l0, 1, %l0
-0x00000008:       c2000000   ld         [%o0], %f0
-0x0000000c:       c4012000   ld         [%o4], %g2
-0x00000010:       a18c2001   fadds      %f0, %f1, %f2
-0x00000014:       81c7e008   ret
-0x00000018:       91e82000   restore    %sp, %g0, %sp
-"""
-
-LOOP = """\
-0x00000000:       9de3bfa0   save       %sp, -96, %sp
-0x00000004:       a18c2001   fadds      %f0, %f1, %f2
-0x00000008:       40bfffde   b          0x00000004
-0x0000000c:       01000000   nop
-0x00000010:       81c7e008   ret
-"""
+#: Sample listings, read from disk. A listing in a Python string cannot be run
+#: through the real assembler, and it drifts from the format the tool sees.
+FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+DIS = (FIXTURES / "dis_trouble.sparc.s").read_text()
+LOOP = (FIXTURES / "dis_loop.sparc.s").read_text()
 
 
 def instrs(text):

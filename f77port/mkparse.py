@@ -429,8 +429,14 @@ def _expand_functions(text: str, plan: BuildPlan, depth: int) -> str:
     return "".join(out)
 
 
-def expand_vars(text: str, plan: BuildPlan, depth: int = 0) -> str:
-    """Expand ``$(...)`` references in *text* using *plan*'s variables."""
+def expand_vars(text: str, plan: BuildPlan, depth: int = 0,
+                target: str | None = None) -> str:
+    """Expand ``$(...)`` references in *text* using *plan*'s variables.
+
+    *target* is the rule target, for ``$@``. A recipe is expanded once per
+    target, because that is how make runs it: ``$(SUBDIRS): ; $(MAKE) -C $@``
+    is one sub-make per directory, not one sub-make called ``$@``.
+    """
     if depth > 32 or "$" not in text:
         return text
 
@@ -449,7 +455,14 @@ def expand_vars(text: str, plan: BuildPlan, depth: int = 0) -> str:
         return expand_vars(plan.variables.get(m.group(1), ""), plan, depth + 1)
 
     text = _VAR_REF.sub(var, text)
-    text = _SHORT_VAR.sub("", text)
+
+    def short(m: re.Match) -> str:
+        # $@ is the target. The rest ($<, $^, $*, $?, $%) are prerequisites or
+        # stems, which name no directory a sub-make could be run in, so they
+        # expand to nothing.
+        return target or "" if m.group(1) == "@" else ""
+
+    text = _SHORT_VAR.sub(short, text)
     return text
 
 
@@ -695,33 +708,41 @@ def read_makefile(path: pathlib.Path | str, *, _depth: int = 0,
     except OSError as exc:
         raise MakeError(f"cannot read {p}: {exc}") from exc
 
+    #: Targets of the rule whose recipe is being read. A recipe runs once per
+    #: target, so `$@` is only meaningful against this list.
+    rule_targets: list[str] = []
+
     for line, is_recipe in _logical_lines(text):
         stripped = line.strip()
 
         if is_recipe:
-            # Only link flags are of interest here. A recipe is never run, and
-            # its other words are commands, not files.
-            expanded = expand_vars(stripped, plan)
-            for word in expanded.split():
-                if word.startswith("-l") and len(word) > 2:
-                    plan.add_lib_name(word[2:])
-                elif word.startswith("-L") and len(word) > 2:
-                    # A relative -L is relative to the Makefile that wrote it,
-                    # not to the top of the tree. Recording it verbatim meant
-                    # `-L../liba` in main/Makefile resolved against the root
-                    # and pointed at a directory that does not exist.
-                    plan.add_lib_dir(word[2:])
-                elif word.startswith("-I") and len(word) > 2:
-                    # -I is where the .inc and .h files live. The scanner
-                    # needs it to resolve an INCLUDE that is not beside the
-                    # file doing the including.
-                    plan.add_include_dir(word[2:])
-                elif word.endswith(LIB_SUFFIXES):
-                    _classify_prereq(word, plan)
-            # A recursive make is how a project builds its libraries. The
-            # sub-make's own Makefile is the only place its sources are
-            # listed, so it has to be read or the library is invisible.
-            _follow_submake(expanded, plan, _depth, seen)
+            # `$(SUBDIRS): ; $(MAKE) -C $@` is the canonical recursive-make
+            # idiom, and expanding `$@` to nothing meant the sub-makes were
+            # never followed: the libraries were invisible and every call into
+            # them was unresolved.
+            for target in rule_targets or [None]:
+                expanded = expand_vars(stripped, plan, target=target)
+                for word in expanded.split():
+                    if word.startswith("-l") and len(word) > 2:
+                        plan.add_lib_name(word[2:])
+                    elif word.startswith("-L") and len(word) > 2:
+                        # A relative -L is relative to the Makefile that wrote
+                        # it, not to the top of the tree. Recording it verbatim
+                        # meant `-L../liba` in main/Makefile resolved against
+                        # the root and pointed at a directory that does not
+                        # exist.
+                        plan.add_lib_dir(word[2:])
+                    elif word.startswith("-I") and len(word) > 2:
+                        # -I is where the .inc and .h files live. The scanner
+                        # needs it to resolve an INCLUDE that is not beside the
+                        # file doing the including.
+                        plan.add_include_dir(word[2:])
+                    elif word.endswith(LIB_SUFFIXES):
+                        _classify_prereq(word, plan)
+                # A recursive make is how a project builds its libraries. The
+                # sub-make's own Makefile is the only place its sources are
+                # listed, so it has to be read or the library is invisible.
+                _follow_submake(expanded, plan, _depth, seen)
             continue
 
         m = _INCLUDE.match(stripped)
@@ -792,6 +813,7 @@ def read_makefile(path: pathlib.Path | str, *, _depth: int = 0,
         if m:
             targets = expand_vars(m.group(1), plan).split()
             prereqs = expand_vars(m.group(2), plan).split()
+            rule_targets = targets
             for t in targets:
                 plan.targets.setdefault(t, []).extend(prereqs)
             for word in prereqs:

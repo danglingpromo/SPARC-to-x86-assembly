@@ -15,13 +15,7 @@ import pytest
 from f77port import cli
 
 SUN = "--sun=-g -O -KPIC -DSYSV"
-F77 = """\
-      SUBROUTINE S(A, N)
-      REAL A(N)
-      INTEGER N
-      A(1) = A(1) + 1.0
-      END
-"""
+F77 = (pathlib.Path(__file__).parent / "fixtures" / "bump.f").read_text()
 
 
 def needs_gcc():

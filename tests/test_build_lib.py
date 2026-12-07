@@ -12,19 +12,17 @@ needs_gcc = pytest.mark.skipif(shutil.which("gcc") is None,
 
 SUN = "--sun=-g -O -KPIC -DSYSV"
 
-SIMPLE = """      SUBROUTINE ADDONE(X, Y)
-      DOUBLE PRECISION X, Y
-      Y = X + 1.0D0
-      RETURN
-      END
-"""
+#: The sample routine, read from disk. A Fortran program in a Python string
+#: cannot be compiled or inspected on its own, and it drifts from the real
+#: thing the tool is pointed at.
+FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 
 
 @pytest.fixture()
 def lib_src(tmp_path):
     d = tmp_path / "src"
     d.mkdir()
-    (d / "addone.f").write_text(SIMPLE)
+    shutil.copy(FIXTURES / "addone.f", d / "addone.f")
     return d
 
 
@@ -76,7 +74,7 @@ def test_prebuilt_asm_is_used_instead_of_recompiling(lib_src, run_cli):
 def test_missing_compiler(tmp_path, run_cli, monkeypatch):
     d = tmp_path / "s"
     d.mkdir()
-    (d / "a.f").write_text(SIMPLE)
+    shutil.copy(FIXTURES / "addone.f", d / "a.f")
     monkeypatch.setattr("shutil.which", lambda _: None)
     code, _, err = run_cli(["build-lib", str(d), SUN])
     assert code == 1 and "compiler not found" in err
@@ -85,7 +83,7 @@ def test_missing_compiler(tmp_path, run_cli, monkeypatch):
 def test_missing_ar(tmp_path, run_cli, monkeypatch):
     d = tmp_path / "s"
     d.mkdir()
-    (d / "a.f").write_text(SIMPLE)
+    shutil.copy(FIXTURES / "addone.f", d / "a.f")
     real = shutil.which
     monkeypatch.setattr("shutil.which",
                         lambda n: None if n == "ar" else real(n))
@@ -161,7 +159,7 @@ def test_sparc_reference_source_is_not_compiled(lib_src, run_cli, fixtures_dir):
     every symbol and the linker refuses the archive."""
     import shutil
     shutil.copy(fixtures_dir / "sample.sparc.s", lib_src / "addone.sparc.s")
-    (lib_src / "addone.sparc.f").write_text(SIMPLE)
+    shutil.copy(FIXTURES / "addone.f", lib_src / "addone.sparc.f")
     code, out, err = run_cli(["build-lib", str(lib_src), SUN,
                               "--name", "demo"])
     assert code == 0, err

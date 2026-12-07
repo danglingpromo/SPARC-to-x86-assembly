@@ -14,18 +14,8 @@ needs_gcc = pytest.mark.skipif(shutil.which("gcc") is None
                                and shutil.which("gfortran") is None,
                                reason="needs a native toolchain")
 
-SPARC_S = """\t.file\t"sample.f"
-\t.text
-\t.globl\tsample_
-sample_:
-\t!#PROLOGUE# 0
-\tsave\t%sp, -128, %sp
-\tld\t[%fp-20], %f2
-\tfmuls\t%f2, %f4, %f6
-\tfadds\t%f6, %f8, %f10
-\tret
-\trst
-"""
+SPARC_S = (pathlib.Path(__file__).parent / "fixtures"
+           / "sample_prologue.sparc.s").read_text()
 
 
 def _files(d, name="s"):

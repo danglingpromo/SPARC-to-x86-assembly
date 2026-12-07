@@ -27,55 +27,24 @@ Three things went wrong before this was handled:
 
 from __future__ import annotations
 
+import pathlib
+
 import pytest
 
 from f77port import asmparse, compare
 from f77port.opclass import OpClass
 
+#: Sample listings, read from disk. A listing in a Python string cannot be run
+#: through the real objdump, and it drifts from the format the tool sees.
+FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+
 #: A short objdump body: real addresses, real byte groups, real mnemonics.
-DIGITS = """\
-00000000 <f_>:
-       0:  9d e3 bf a0     save  %sp, -0x60, %sp
-       4:  a1 00 00 00     add  %g0, %g0, %g0
-       8:  83 a0 0a 22     fadds  %f0, %f2, %f4
-       c:  85 a0 0a 44     fsubs  %f4, %f4, %f2
-      10:  87 a0 0a 66     fmuls  %f6, %f6, %f6
-      14:  89 a0 0a 88     fdivs  %f8, %f8, %f8
-      18:  91 a0 0a 22     faddd  %f0, %f2, %f4
-      1c:  81 c7 e0 08     ret
-"""
-
-LOOP = """\
-00000000 <f_>:
-   0:   9d e3 bf a0     save  %sp, -96, %sp
-   4:   91 a3 09 48     fmuld  %f12, %f8, %f8
-   8:   91 a2 88 48     faddd  %f10, %f8, %f8
-   c:   12 4f ff fe     bne  %icc, 4 <f_+0x4>
-  10:   82 00 60 08     add  %g1, 8, %g1
-  14:   81 cf e0 08     return  %i7 + 8
-"""
-
-HEADER = """\
-x.o:     file format elf32-sparc
-
-
-Disassembly of section .text:
-
-00000000 <f_>:
-   0:   9d e3 bf a0     save  %sp, -96, %sp
-"""
+DIGITS = (FIXTURES / "objdump_digits.sparc.s").read_text()
+LOOP = (FIXTURES / "objdump_loop.sparc.s").read_text()
+HEADER = (FIXTURES / "objdump_header.sparc.s").read_text()
 
 #: Ordinary `f77 -S` output, which the objdump handling must not disturb.
-NORMAL = """\
-\t.file   "x.f"
-\t.section        ".text"
-\t.global f_
-f_:
-\t save  %sp, -0x60, %sp
-\t fadds %f0, %f2, %f4
-\t ret
-\t restore
-"""
+NORMAL = (FIXTURES / "normal.sparc.s").read_text()
 
 
 def parse_sparc(text):

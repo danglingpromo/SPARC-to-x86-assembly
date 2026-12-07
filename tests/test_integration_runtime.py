@@ -271,26 +271,11 @@ class TestLeafRedZoneGuard:
         assert "stmxcsr" not in res.text
 
 
-FMA_FORTRAN = """
-      DOUBLE PRECISION FUNCTION POLY(A, B, C)
-      DOUBLE PRECISION A, B, C
-      POLY = A*B + C
-      END
-"""
+FMA_FORTRAN = (pathlib.Path(__file__).parent / "fixtures"
+               / "poly.f").read_text()
 
-FMA_DRIVER = r"""
-#include <stdio.h>
-#include <string.h>
-extern double poly_(double*, double*, double*);
-int main(void){
-    unsigned long long ab = 0x3FF0000000000001ULL;  /* 1 + 2^-52 */
-    unsigned long long bb = 0x3FEFFFFFFFFFFFFFULL;  /* 1 - 2^-52 */
-    double a, b, c = -1.0;
-    memcpy(&a, &ab, 8); memcpy(&b, &bb, 8);
-    printf("%.20g\n", poly_(&a, &b, &c));
-    return 0;
-}
-"""
+FMA_DRIVER = (pathlib.Path(__file__).parent / "fixtures"
+              / "poly_driver.c").read_text()
 
 
 @needs_gcc

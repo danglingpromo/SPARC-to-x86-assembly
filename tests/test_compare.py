@@ -81,33 +81,14 @@ class TestRatios:
             SPARC_OK, X86_OK).render()
 
 
-DELAY_SLOT_SPARC = """
-main:
-        fmuld   %f8, %f12, %f8
-.L2:
-        fmuld   %f8, %f12, %f8
-        addcc   %g1, -1, %g1
-        bne,pt  %icc, .L2
-         faddd  %f8, %f10, %f8
-        ret
-        nop
-"""
+DELAY_SLOT_SPARC = (FIXTURES / "delay_slot.sparc.s").read_text()
 """A reduction loop whose final faddd sits in the branch delay slot.
 
 Slicing the body at the branch drops it, so the loop looks like it has one FP
 op where x86 has two -- a false "different computation" verdict.
 """
 
-DELAY_SLOT_X86 = """
-main:
-        mulsd   %xmm2, %xmm0
-.L2:
-        mulsd   %xmm2, %xmm0
-        addsd   %xmm1, %xmm0
-        subl    $1, %eax
-        jne     .L2
-        ret
-"""
+DELAY_SLOT_X86 = (FIXTURES / "delay_slot.x86.s").read_text()
 
 
 class TestBranchDelaySlot:
@@ -135,16 +116,7 @@ class TestBranchDelaySlot:
         assert body is not None and body.fp_count > 0
 
 
-NESTED = """
-L1:
-\tfmuld %f0, %f2, %f4
-L2:
-\tfaddd %f4, %f6, %f8
-\tba L2
-\tnop
-\tba L1
-\tnop
-"""
+NESTED = (FIXTURES / "nested_loops.sparc.s").read_text()
 
 
 class TestLoopBodySelection:

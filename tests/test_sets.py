@@ -7,6 +7,7 @@ feedback loop is retyping that one line.
 
 from __future__ import annotations
 
+import pathlib
 import re
 
 import pytest
@@ -15,16 +16,7 @@ from f77port import cli
 
 SUN = "--sun=-g -O -KPIC -DSYSV"
 
-SAX_F = """\
-      SUBROUTINE SAXPY(N, S, X, A)
-      INTEGER N, I
-      DOUBLE PRECISION S, X(*), A(*)
-      DO 10 I = 1, N
-        A(I) = A(I) + X(I)*S
-   10 CONTINUE
-      RETURN
-      END
-"""
+SAX_F = (pathlib.Path(__file__).parent / "fixtures" / "saxpy.f").read_text()
 
 
 def touch(d, *names):

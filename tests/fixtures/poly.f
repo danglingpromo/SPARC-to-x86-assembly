@@ -1,0 +1,4 @@
+      DOUBLE PRECISION FUNCTION POLY(A, B, C)
+      DOUBLE PRECISION A, B, C
+      POLY = A*B + C
+      END
