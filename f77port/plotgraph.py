@@ -353,10 +353,16 @@ def _html(fig: dict, title: str, plotly_src: str,
         focus_js = _FOCUS_JS.replace("__DATA__", json.dumps(focus))
         panel_html = """\
 <div id="panel">
-  <div id="hint">Type to find a routine, then click one to draw its
-    neighbourhood.</div>
-  <input id="q" placeholder="routine name...">
-  <ul id="list"></ul>
+  <div id="bar">
+    <span id="title">routines</span>
+    <button id="toggle" title="collapse the panel (c)">&#9664;</button>
+  </div>
+  <div id="body">
+    <div id="hint">Type to find a routine, then click one to draw its
+      neighbourhood.</div>
+    <input id="q" placeholder="routine name...">
+    <ul id="list"></ul>
+  </div>
 </div>"""
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -377,6 +383,15 @@ def _html(fig: dict, title: str, plotly_src: str,
             max-height: 90vh; overflow: auto; font-size: 12px;
             background: rgba(255,255,255,.96); padding: 8px 10px;
             border: 1px solid #ddd; border-radius: 4px; }}
+  #panel.collapsed {{ width: auto; padding: 4px 6px; overflow: hidden; }}
+  #panel.collapsed #body {{ display: none; }}
+  #bar {{ display: flex; align-items: center; justify-content: space-between;
+          gap: 8px; }}
+  #title {{ font-weight: 600; color: #444; }}
+  #toggle {{ border: 1px solid #ccc; background: #f7f7f7; cursor: pointer;
+             border-radius: 3px; padding: 0 6px; font-size: 12px;
+             line-height: 18px; }}
+  #toggle:hover {{ background: #eee; }}
   #panel input {{ width: 100%; box-sizing: border-box; padding: 4px;
                   margin-bottom: 6px; }}
   #panel ul {{ list-style: none; margin: 0; padding: 0; }}
@@ -525,7 +540,31 @@ _FOCUS_JS = r"""
   var panel = document.getElementById("panel");
   var q = document.getElementById("q");
   var ul = document.getElementById("list");
+  var toggle = document.getElementById("toggle");
+  var title = document.getElementById("title");
   panel.style.display = "block";
+
+  // Collapsing the panel is how the picture gets the whole window. The
+  // selection is kept, so expanding again shows the same routine rather than
+  // resetting to the busiest one.
+  var current = null;
+  function setCollapsed(on) {
+    panel.classList.toggle("collapsed", on);
+    toggle.innerHTML = on ? "&#9654;" : "&#9664;";
+    toggle.title = on ? "expand the panel (c)" : "collapse the panel (c)";
+    if (on) { title.textContent = current ? current.n : "routines"; }
+    else { title.textContent = "routines"; }
+    // Plotly sizes to its container, so a resize must be announced.
+    window.dispatchEvent(new Event("resize"));
+  }
+  toggle.onclick = function () {
+    setCollapsed(!panel.classList.contains("collapsed"));
+  };
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "c" && !/^(INPUT|TEXTAREA)$/.test(ev.target.tagName)) {
+      setCollapsed(!panel.classList.contains("collapsed"));
+    }
+  });
 
   function renderList(filter) {
     var f = (filter || "").toLowerCase();
@@ -541,6 +580,8 @@ _FOCUS_JS = r"""
         Array.prototype.forEach.call(ul.children,
           function (c) { c.classList.remove("sel"); });
         li.classList.add("sel");
+        current = n;
+        if (panel.classList.contains("collapsed")) title.textContent = n.n;
         draw(n.k);
       };
       ul.appendChild(li);
@@ -551,7 +592,7 @@ _FOCUS_JS = r"""
   renderList("");
   // Start on the busiest routine so the page is not blank.
   var busiest = DATA.nodes.slice().sort(function (a, b) { return b.c - a.c; })[0];
-  if (busiest) draw(busiest.k);
+  if (busiest) { current = busiest; draw(busiest.k); }
 })();
 """
 

@@ -190,3 +190,50 @@ class TestLayoutScales:
         layers = plotgraph._layers(g)
         roots = g.roots()
         assert all(layers[r] == 0 for r in roots)
+
+
+class TestCollapsiblePanel:
+    """The panel covers the picture. Collapsing it is how the graph gets the
+    whole window, and the selection must survive the round trip.
+    """
+
+    def _page(self, tmp_path):
+        g = chain(tmp_path, plotgraph.FOCUS_THRESHOLD + 20)
+        html = tmp_path / "g.html"
+        plotgraph.write_html(g, html)
+        return html.read_text()
+
+    def test_the_panel_has_a_toggle(self, tmp_path):
+        assert 'id="toggle"' in self._page(tmp_path)
+
+    def test_the_panel_has_a_collapsed_state(self, tmp_path):
+        assert "#panel.collapsed" in self._page(tmp_path)
+
+    def test_the_body_is_hidden_when_collapsed(self, tmp_path):
+        assert "#panel.collapsed #body" in self._page(tmp_path)
+
+    def test_the_toggle_flips_the_class(self, tmp_path):
+        assert 'classList.toggle("collapsed"' in self._page(tmp_path)
+
+    def test_the_keyboard_shortcut_is_bound(self, tmp_path):
+        assert 'ev.key === "c"' in self._page(tmp_path)
+
+    def test_the_shortcut_ignores_typing_in_the_search_box(self, tmp_path):
+        """Pressing 'c' while searching must type a c, not collapse."""
+        assert "INPUT|TEXTAREA" in self._page(tmp_path)
+
+    def test_the_selection_is_remembered(self, tmp_path):
+        assert "current = n" in self._page(tmp_path)
+
+    def test_the_collapsed_chip_names_the_routine(self, tmp_path):
+        assert "title.textContent = n.n" in self._page(tmp_path)
+
+    def test_a_resize_is_announced(self, tmp_path):
+        """Plotly sizes to its container, so it must be told."""
+        assert 'new Event("resize")' in self._page(tmp_path)
+
+    def test_a_small_graph_has_no_panel(self, tmp_path):
+        g = chain(tmp_path, 5)
+        html = tmp_path / "g.html"
+        plotgraph.write_html(g, html)
+        assert 'id="toggle"' not in html.read_text()

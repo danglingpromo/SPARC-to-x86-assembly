@@ -427,9 +427,9 @@ def build(roots: list[pathlib.Path], *, follow_makefile: bool = True,
             # the tree, are separate repos so the report can say where a
             # routine came from.
             for libdir in plan.lib_dirs:
+                # add_lib_dir resolved this against the Makefile that wrote
+                # it, so it is already absolute.
                 p = pathlib.Path(libdir)
-                if not p.is_absolute():
-                    p = root / p
                 if p.is_dir():
                     graph.repos.append(_repo_entry(p.name, p, "libdir", None))
                     scan_dir(p, p.name)
@@ -463,7 +463,10 @@ def build(roots: list[pathlib.Path], *, follow_makefile: bool = True,
                 continue
             try:
                 sub_plan = mkparse.read_makefile(sub_mf)
-            except mkparse.MakeError as exc:
+            except mkparse.MakeError as exc:  # pragma: no cover - TOCTOU
+                # Both paths that record a sub-makefile read it first, so this
+                # can only fire if the file disappears between the two reads.
+                # Kept because a vanished file must not abort the whole scan.
                 graph.notes.append(f"{sub_mf}: {exc}")
                 continue
             for d in sub_plan.include_dirs:
@@ -481,9 +484,9 @@ def build(roots: list[pathlib.Path], *, follow_makefile: bool = True,
             # without this the library is a name with no routines behind it --
             # the exact "unresolved calls" symptom this feature exists to fix.
             for libdir in sub_plan.lib_dirs:
+                # Already absolute: add_lib_dir resolved it against the
+                # sub-make that wrote it.
                 p = pathlib.Path(libdir)
-                if not p.is_absolute():
-                    p = sub_root / p
                 if p.is_dir():
                     graph.repos.append(_repo_entry(p.name, p, "libdir", None))
                     scan_dir(p, p.name)
