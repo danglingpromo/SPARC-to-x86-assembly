@@ -213,7 +213,8 @@ class TestCollapsiblePanel:
         assert "#panel.collapsed #body" in self._page(tmp_path)
 
     def test_the_toggle_flips_the_class(self, tmp_path):
-        assert 'classList.toggle("collapsed"' in self._page(tmp_path)
+        assert 'addClass(panel, "collapsed")' in self._page(tmp_path)
+        assert 'removeClass(panel, "collapsed")' in self._page(tmp_path)
 
     def test_the_keyboard_shortcut_is_bound(self, tmp_path):
         assert 'ev.key === "c"' in self._page(tmp_path)
@@ -226,11 +227,27 @@ class TestCollapsiblePanel:
         assert "current = n" in self._page(tmp_path)
 
     def test_the_collapsed_chip_names_the_routine(self, tmp_path):
-        assert "title.textContent = n.n" in self._page(tmp_path)
+        assert "title.innerHTML = n.n" in self._page(tmp_path)
 
     def test_a_resize_is_announced(self, tmp_path):
         """Plotly sizes to its container, so it must be told."""
-        assert 'new Event("resize")' in self._page(tmp_path)
+        assert 'initEvent("resize"' in self._page(tmp_path)
+
+    def test_the_script_avoids_modern_dom_apis(self, tmp_path):
+        """An older browser throws on these and the whole script stops, which
+        is why the button did nothing on the Red Hat 8 box."""
+        page = self._page(tmp_path)
+        # Strip // comments: the code explains what it avoids, by name.
+        code = "\n".join(line.split("//")[0] for line in page.splitlines())
+        for modern in ("classList", "new Event(", "=>", "addEventListener"):
+            assert modern not in code, modern
+
+    def test_the_header_bar_also_toggles(self, tmp_path):
+        assert "bar.onclick" in self._page(tmp_path)
+
+    def test_the_keycode_fallback_is_present(self, tmp_path):
+        """ev.key does not exist in an old browser; keyCode does."""
+        assert "ev.keyCode === 67" in self._page(tmp_path)
 
     def test_a_small_graph_has_no_panel(self, tmp_path):
         g = chain(tmp_path, 5)

@@ -542,29 +542,76 @@ _FOCUS_JS = r"""
   var ul = document.getElementById("list");
   var toggle = document.getElementById("toggle");
   var title = document.getElementById("title");
+  var bar = document.getElementById("bar");
   panel.style.display = "block";
 
   // Collapsing the panel is how the picture gets the whole window. The
   // selection is kept, so expanding again shows the same routine rather than
   // resetting to the busiest one.
+  //
+  // Written against the oldest DOM the target machines run: no classList
+  // second argument, no Event constructor, no arrow functions. An older
+  // browser throws on any of those and the whole script stops, which is why
+  // the button did nothing on the Red Hat 8 box while the rest of the page
+  // still rendered.
   var current = null;
+
+  function hasClass(el, name) {
+    return (" " + el.className + " ").indexOf(" " + name + " ") >= 0;
+  }
+  function addClass(el, name) {
+    if (!hasClass(el, name)) { el.className += " " + name; }
+  }
+  function removeClass(el, name) {
+    el.className = (" " + el.className + " ")
+      .replace(" " + name + " ", " ").replace(/^\s+|\s+$/g, "");
+  }
+  function fireResize() {
+    // Plotly sizes to its container, so it must be told. createEvent is the
+    // form every browser back to IE9 understands.
+    var ev;
+    try {
+      ev = document.createEvent("Event");
+      ev.initEvent("resize", true, true);
+    } catch (e) {
+      ev = document.createEvent("UIEvents");
+      ev.initUIEvent("resize", true, true, window, 1);
+    }
+    window.dispatchEvent(ev);
+  }
+
   function setCollapsed(on) {
-    panel.classList.toggle("collapsed", on);
+    if (on) { addClass(panel, "collapsed"); } else { removeClass(panel, "collapsed"); }
     toggle.innerHTML = on ? "&#9654;" : "&#9664;";
     toggle.title = on ? "expand the panel (c)" : "collapse the panel (c)";
-    if (on) { title.textContent = current ? current.n : "routines"; }
-    else { title.textContent = "routines"; }
-    // Plotly sizes to its container, so a resize must be announced.
-    window.dispatchEvent(new Event("resize"));
+    title.innerHTML = (on && current) ? current.n : "routines";
+    fireResize();
   }
-  toggle.onclick = function () {
-    setCollapsed(!panel.classList.contains("collapsed"));
+
+  function flip() {
+    setCollapsed(!hasClass(panel, "collapsed"));
+  }
+
+  // Both the button and the header bar toggle, so a click anywhere on the
+  // strip works even if the button itself is hard to hit.
+  toggle.onclick = function (ev) {
+    if (ev && ev.stopPropagation) { ev.stopPropagation(); }
+    flip();
+    return false;
   };
-  document.addEventListener("keydown", function (ev) {
-    if (ev.key === "c" && !/^(INPUT|TEXTAREA)$/.test(ev.target.tagName)) {
-      setCollapsed(!panel.classList.contains("collapsed"));
+  bar.onclick = function (ev) {
+    if (ev && ev.target === toggle) { return; }
+    flip();
+  };
+
+  document.onkeydown = function (ev) {
+    ev = ev || window.event;
+    var tag = (ev.target || ev.srcElement || {}).tagName || "";
+    if ((ev.key === "c" || ev.keyCode === 67) &&
+        !/^(INPUT|TEXTAREA)$/.test(tag)) {
+      flip();
     }
-  });
+  };
 
   function renderList(filter) {
     var f = (filter || "").toLowerCase();
@@ -578,17 +625,18 @@ _FOCUS_JS = r"""
       li.innerHTML = n.n + ' <span class="meta">' + n.f + ":" + n.ln + "</span>";
       li.onclick = function () {
         Array.prototype.forEach.call(ul.children,
-          function (c) { c.classList.remove("sel"); });
-        li.classList.add("sel");
+          function (c) { removeClass(c, "sel"); });
+        addClass(li, "sel");
         current = n;
-        if (panel.classList.contains("collapsed")) title.textContent = n.n;
+        if (hasClass(panel, "collapsed")) { title.innerHTML = n.n; }
         draw(n.k);
       };
       ul.appendChild(li);
     });
   }
 
-  q.addEventListener("input", function () { renderList(q.value); });
+  q.oninput = function () { renderList(q.value); };
+  q.onkeyup = function () { renderList(q.value); };
   renderList("");
   // Start on the busiest routine so the page is not blank.
   var busiest = DATA.nodes.slice().sort(function (a, b) { return b.c - a.c; })[0];
