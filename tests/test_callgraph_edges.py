@@ -92,15 +92,24 @@ class TestYamlWriterEdges:
 
 
 class TestScannerEdges:
-    def test_unreadable_file_is_reported(self, tmp_path):
+    def test_unreadable_file_is_reported(self, tmp_path, monkeypatch):
+        """A read error must be a note, not a crash.
+
+        The error is simulated rather than produced with ``chmod 000``: root
+        ignores the permission bits, so a chmod-based test passes as a normal
+        user and fails in a container that runs as root. Patching ``read_text``
+        tests the same code path on every machine.
+        """
         p = tmp_path / "a.f"
         p.write_text("      SUBROUTINE A\n      END\n")
-        p.chmod(0o000)
-        try:
-            res = srcscan.scan_fortran(p)
-            assert res.routines == []
-        finally:
-            p.chmod(0o644)
+
+        def boom(*a, **k):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(pathlib.Path, "read_text", boom)
+        res = srcscan.scan_fortran(p)
+        assert res.routines == []
+        assert res.notes
 
     def test_fixed_form_short_line(self, tmp_path):
         p = write(tmp_path, "a.f", "      SUBROUTINE A\nX\n      END\n")
@@ -164,24 +173,34 @@ class TestGraphEdges:
         a_nodes = [n for n in g.nodes.values() if n.name == "A"]
         assert len(a_nodes) == 1
 
-    def test_unreadable_file_is_noted(self, tmp_path):
-        p = write(tmp_path, "a.f", "      SUBROUTINE A\n      END\n")
-        p.chmod(0o000)
-        try:
-            g = callgraph.build([tmp_path], follow_makefile=False)
-            assert g.notes
-        finally:
-            p.chmod(0o644)
-
-    def test_unreadable_makefile_is_noted(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "SRC = a.f\n")
+    def test_unreadable_file_is_noted(self, tmp_path, monkeypatch):
+        """Simulated, not chmod: root ignores permission bits."""
         write(tmp_path, "a.f", "      SUBROUTINE A\n      END\n")
-        mf.chmod(0o000)
-        try:
-            g = callgraph.build([tmp_path])
-            assert any("Makefile" in n for n in g.notes)
-        finally:
-            mf.chmod(0o644)
+        real = pathlib.Path.read_text
+
+        def guarded(self, *a, **k):
+            if self.suffix == ".f":
+                raise PermissionError(13, "Permission denied")
+            return real(self, *a, **k)
+
+        monkeypatch.setattr(pathlib.Path, "read_text", guarded)
+        g = callgraph.build([tmp_path], follow_makefile=False)
+        assert any("cannot read" in n for n in g.notes)
+
+    def test_unreadable_makefile_is_noted(self, tmp_path, monkeypatch):
+        """Simulated, not chmod: root ignores permission bits."""
+        write(tmp_path, "Makefile", "SRC = a.f\n")
+        write(tmp_path, "a.f", "      SUBROUTINE A\n      END\n")
+        real = pathlib.Path.read_text
+
+        def guarded(self, *a, **k):
+            if self.name == "Makefile":
+                raise PermissionError(13, "Permission denied")
+            return real(self, *a, **k)
+
+        monkeypatch.setattr(pathlib.Path, "read_text", guarded)
+        g = callgraph.build([tmp_path])
+        assert any("Makefile" in n for n in g.notes)
 
     def test_depth_of_unreachable_node(self, tmp_path):
         write(tmp_path, "a.f", """\

@@ -34,7 +34,9 @@ addopts = [
     "--strict-config",
     "--cov=f77port",
     "--cov-report=term-missing",
-    "--cov-fail-under=90",
+    # 95, not 90. The call-graph feature added ~2500 lines and the suite covers
+    # them; a 90 gate would let a whole new module land untested.
+    "--cov-fail-under=95",
 ]
 markers = [
     "integration: needs a native gcc/gfortran to compile and run",

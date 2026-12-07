@@ -241,6 +241,13 @@ files to look at, best first:
 `--json` and `-o FILE` give the same ranking in a machine-readable form, for
 feeding to an AI or diffing two runs.
 
+`--files-only` prints just the paths, one per line, so the result can be piped
+straight into an editor:
+
+```sh
+f77port trace ./src cases/run17.dat --files-only | xargs vim
+```
+
 ### Reusing a graph
 
 `--graph callgraph.yaml` reads a document written earlier instead of rescanning
@@ -307,3 +314,27 @@ than a stated gap.
 
 `trace` exits 2 when nothing matched, so a script can tell "no candidates" from
 "candidates found".
+
+---
+
+## 7. Running on another machine
+
+The tool has no third-party dependencies, so it runs anywhere Python 3.8-3.11
+does. Two ways to use it on a machine where you do not want to install it:
+
+```sh
+# straight from a checkout, no install
+PYTHONPATH=/path/to/SPARC-to-x86-assembly python3 -m f77port graph ./src
+
+# or install it into a venv
+python3 -m venv .venv && .venv/bin/pip install -e /path/to/SPARC-to-x86-assembly
+```
+
+The plotly page needs a browser and, by default, network access for the CDN.
+On an air-gapped machine, download `plotly-2.27.0.min.js` once and inline it:
+
+```sh
+f77port graph ./src --html g.html --plotly-js /path/to/plotly-2.27.0.min.js
+```
+
+The YAML and Mermaid outputs need nothing at all.

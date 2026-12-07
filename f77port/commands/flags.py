@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 
 from .. import flags as flags_mod
 from . import Formatter, resolve_config
@@ -41,6 +42,8 @@ def register(sub: argparse._SubParsersAction) -> None:
                          "instead of the audit set")
     sp.add_argument("--audit-summary", action="store_true",
                     help="print why each audit flag is present")
+    sp.add_argument("--json", action="store_true",
+                    help="print the mapping as JSON on stdout")
     sp.set_defaults(func=run)
 
 
@@ -49,6 +52,20 @@ def run(args: argparse.Namespace) -> int:
     if cfg is None:
         return 5
     tr = flags_mod.translate(cfg["sun_flags"], audit=not args.fast)
+
+    if args.json:
+        # --json means "the document is the whole of stdout". The human report
+        # goes to stderr so the output stays parseable.
+        print(json.dumps({
+            "sun_flags": list(cfg["sun_flags"]),
+            "gfortran_flags": list(tr.gfortran_flags),
+            "sparc_mode": cfg["sparc_mode"],
+            "sparc_bits": cfg["sparc_bits"],
+            "warnings": list(tr.warnings),
+            "errors": list(tr.errors),
+        }, indent=2))
+        return 1 if tr.errors else 0
+
     print(f"sun f77 flags   : {' '.join(cfg['sun_flags'])}")
     print(f"gfortran flags  : {tr.render()}")
     print(f"sparc target    : {cfg['sparc_mode']} ({cfg['sparc_bits']}-bit)")

@@ -205,7 +205,9 @@ class CallGraph:
             roots = [next(iter(self.nodes))]
         if key in roots:
             return 0
-        seen = {key}
+        # The target must not be pre-marked as seen: doing so stops the search
+        # from ever enqueueing it, and every node below a root then reports -1.
+        seen: set[str] = set()
         queue = deque((r, 0) for r in roots)
         while queue:
             k, d = queue.popleft()
@@ -249,11 +251,25 @@ def _key_for(routine: srcscan.Routine) -> str:
 
 
 def _walk_sources(root: pathlib.Path, limit: int) -> list[pathlib.Path]:
-    """Every scannable source file under *root*, skipping build directories."""
+    """Every scannable source file under *root*, skipping build directories.
+
+    Directories are visited by resolved path, so a symlink that points back up
+    the tree cannot make the walk run forever. That is not hypothetical: a
+    source tree with ``lib/current -> ..`` is common, and without this the walk
+    would loop until the file limit was hit, reporting thousands of duplicates.
+    """
     out: list[pathlib.Path] = []
+    seen_dirs: set[pathlib.Path] = set()
     stack = [root]
     while stack and len(out) < limit:
         d = stack.pop()
+        try:
+            resolved = d.resolve()
+        except OSError:
+            continue
+        if resolved in seen_dirs:
+            continue
+        seen_dirs.add(resolved)
         try:
             entries = sorted(d.iterdir())
         except OSError:
@@ -272,6 +288,18 @@ def _walk_sources(root: pathlib.Path, limit: int) -> list[pathlib.Path]:
 
 def _repo_entry(name: str, root: pathlib.Path, kind: str,
                 plan: mkparse.BuildPlan | None) -> dict:
+    # The root is recorded absolute. A relative path in the document is
+    # meaningless once the file is read from another directory, and "graph ."
+    # would otherwise write a root of "." that resolves to wherever the reader
+    # happens to be.
+    try:
+        root = root.resolve()
+    except OSError:
+        pass
+    # A name of "." or "" is not a name. The directory's own name is what a
+    # reader recognises.
+    if not name or name in (".", ".."):
+        name = root.name or str(root)
     entry = {"name": name, "root": str(root), "kind": kind}
     if plan is not None:
         entry["makefile"] = str(plan.makefile)
@@ -338,15 +366,21 @@ def build(roots: list[pathlib.Path], *, follow_makefile: bool = True,
         graph.repos.append(_repo_entry(root.name or str(root), root,
                                        "makefile" if plan else "tree", plan))
 
+        if plan is not None:
+            # The Makefile's notes are reported whether or not it produced a
+            # source list. A Makefile whose sources are computed by a shell
+            # command yields no sources *and* the reason why, and dropping the
+            # reason leaves the reader with an empty graph and no explanation.
+            for note in plan.notes:
+                graph.notes.append(f"{mf.name}: {note}")
+            for u in plan.unresolved:
+                graph.notes.append(f"{mf.name}: unresolved {u}")
+
         if plan is not None and plan.sources:
             # The Makefile's own source list is authoritative: it is what the
             # build actually compiles, and a file it does not mention is not
             # part of the program.
             scan_dir(root, root.name or str(root), only=plan.sources)
-            for note in plan.notes:
-                graph.notes.append(f"{mf.name}: {note}")
-            for u in plan.unresolved:
-                graph.notes.append(f"{mf.name}: unresolved {u}")
             # Library directories named by -L, and library sources found in
             # the tree, are separate repos so the report can say where a
             # routine came from.

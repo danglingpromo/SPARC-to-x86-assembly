@@ -351,8 +351,14 @@ def mermaid(graph: callgraph.CallGraph, *, max_nodes: int = 200) -> str:
         if drawn >= max_nodes * 4:
             lines.append("    %% edge limit reached")
             break
+        # An edge whose source is not a node cannot be drawn: the id lookup
+        # would raise. That happens when a caller passes a hand-built graph.
+        if edge.src not in ids:
+            continue
         if edge.resolved:
             for t in edge.targets:
+                if t not in ids:
+                    continue
                 lines.append(f"    {ids[edge.src]} --> {ids[t]}")
                 drawn += 1
         else:

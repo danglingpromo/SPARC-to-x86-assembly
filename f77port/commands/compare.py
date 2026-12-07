@@ -72,11 +72,14 @@ def run(args: argparse.Namespace) -> int:
         if name == base:
             name = pathlib.Path(args.sparc).stem
         print(rep.receipt(name))
+    elif args.json:
+        # --json means "the document is the whole of stdout". Printing the
+        # human report first made the output unparseable, which defeats the
+        # point of asking for JSON.
+        print(json.dumps(_report_dict(rep), indent=2))
     else:
         print(rep.render())
     ok = rep.ratios.ok and rep.leaks.clean and not rep.empty
-    if args.json:
-        print(json.dumps(_report_dict(rep), indent=2))
     if ok:
         return 0
     return 0 if not args.strict else 2

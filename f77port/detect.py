@@ -72,6 +72,14 @@ def looks_like_build_log(lines: list[Line]) -> bool:
     return False
 
 
+#: Type words that begin a Fortran declaration. Used with a following name to
+#: recognise a declaration line, which is what a real source file is full of.
+_FORTRAN_TYPE_WORDS = frozenset({
+    "integer", "real", "double", "complex", "logical", "character", "byte",
+    "dimension", "common", "parameter", "external", "intrinsic", "save",
+    "data", "implicit", "allocatable", "pointer", "target", "intent",
+})
+
 #: Tokens that only appear in Fortran source, never in an assembly listing.
 #: Used to tell "wrong file supplied" apart from "files genuinely differ".
 _FORTRAN_MARKERS = (
@@ -83,21 +91,35 @@ _FORTRAN_MARKERS = (
 
 
 def looks_like_fortran(lines: list[Line]) -> bool:
-    """True if the text reads as Fortran source rather than an assembly listing."""
+    """True if the text reads as Fortran source rather than an assembly listing.
+
+    Two independent markers are required, because either alone is weak:
+
+    * a statement keyword in the first position (``SUBROUTINE``, ``INTEGER``,
+      ``DIMENSION`` ...). An assembler mnemonic is never one of these.
+    * a declaration-shaped line: a type word followed by a name, or a
+      parenthesised argument list. This is what separates real source from a
+      file that merely mentions ``return`` in a comment.
+
+    An earlier version also required lines of five or more words. That was
+    wrong: ``INTEGER N`` and ``RETURN`` are two words and are perfectly normal
+    Fortran, so a genuine source file was reported as "unknown dialect".
+    """
     hits = 0
-    seen_long = 0
+    shaped = 0
     for ln in lines:
         raw = ln.raw.strip().lower()
         if not raw or raw[0] in "c*!#":
             continue
-        head = raw.split()[0].rstrip("(:,")
+        words = raw.split()
+        head = words[0].rstrip("(:,")
         if head in _FORTRAN_MARKERS:
             hits += 1
-        # Fortran statements run long; assembler mnemonics do not. Requiring a
-        # few long lines stops two-word junk from passing as source.
-        if len(raw.split()) >= 5:
-            seen_long += 1
-        if hits >= 2 and seen_long >= 2:
+        # A declaration or a call: "integer n", "real*8 x(10)", "call foo(a)".
+        if len(words) >= 2 and (head in _FORTRAN_TYPE_WORDS
+                                or "(" in raw):
+            shaped += 1
+        if hits >= 2 and shaped >= 1:
             return True
     return False
 

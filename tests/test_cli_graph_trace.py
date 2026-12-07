@@ -197,6 +197,30 @@ class TestTraceCommand:
         assert code == 2
         assert "no routine" in stdout
 
+    def test_files_only_prints_paths_and_nothing_else(self, run_cli, project):
+        inp = write(project, "in.dat", "SPLINE\n")
+        code, stdout, _ = run_cli(["trace", str(project), str(inp),
+                                   "--no-makefile", "--files-only"])
+        assert code == 0
+        lines = [ln for ln in stdout.splitlines() if ln.strip()]
+        assert lines
+        for line in lines:
+            assert line.endswith(".f"), line
+        assert "score" not in stdout
+
+
+class TestRepoNaming:
+    def test_a_dot_root_is_named_after_the_directory(self, run_cli, project,
+                                                     monkeypatch):
+        """`graph .` must not record the repo name as "."."""
+        monkeypatch.chdir(project)
+        out = project / "cg.yaml"
+        code, _, _ = run_cli(["graph", ".", "-o", str(out)])
+        assert code == 0
+        doc = yamlread.load(out.read_text())
+        assert doc["repos"][0]["name"] == project.name
+        assert doc["repos"][0]["root"] == str(project.resolve())
+
 
 class TestHelp:
     def test_graph_help(self, run_cli):

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import pathlib
 import re
+from collections import deque
 
 from . import callgraph, srcscan
 
@@ -226,47 +227,65 @@ def _normalise_number(tok: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _source_text(node: callgraph.Node) -> str:
-    """The routine's own source, from its header to the next routine.
+class _SourceCache:
+    """Per-trace cache of file text and routine boundaries.
 
-    Reading the whole file would credit every routine in it with every token in
-    it, which makes a file with ten routines look like ten equally good
-    candidates. The slice is bounded by the next routine's line in the same
-    file, or by the end of the file.
+    Reading a file once per routine made the trace quadratic in file size: a
+    file with twenty routines was read twenty times. The cache is an object
+    rather than module state so two traces cannot see each other's files, and
+    so a test cannot leak a stale entry into the next one.
+    """
+
+    def __init__(self, graph: callgraph.CallGraph) -> None:
+        self._lines: dict[pathlib.Path, list[str]] = {}
+        #: file -> routines in it, sorted by line
+        self._by_file: dict[pathlib.Path, list[callgraph.Node]] = {}
+        for node in graph.nodes.values():
+            self._by_file.setdefault(node.file, []).append(node)
+        for nodes in self._by_file.values():
+            nodes.sort(key=lambda n: n.line)
+
+    def lines(self, path: pathlib.Path) -> list[str]:
+        if path not in self._lines:
+            try:
+                self._lines[path] = path.read_text(
+                    errors="replace").splitlines()
+            except OSError:
+                self._lines[path] = []
+        return self._lines[path]
+
+    def text_of(self, node: callgraph.Node) -> str:
+        """The routine's own source, from its header to the next routine.
+
+        Reading the whole file would credit every routine in it with every
+        token in it, which makes a file with ten routines look like ten
+        equally good candidates. The slice is bounded by the next routine's
+        line in the same file, or by the end of the file.
+        """
+        lines = self.lines(node.file)
+        if not lines:
+            return ""
+        start = max(node.line - 1, 0)
+        end = len(lines)
+        for other in self._by_file.get(node.file, ()):
+            if other.line > node.line:
+                end = min(end, other.line - 1)
+                break
+        return "\n".join(lines[start:end])
+
+
+def _source_text(node: callgraph.Node) -> str:
+    """The routine's own source, without a cache.
+
+    Kept for callers that have one node and no graph. The trace itself uses
+    :class:`_SourceCache`, which reads each file once.
     """
     try:
         lines = node.file.read_text(errors="replace").splitlines()
     except OSError:
         return ""
     start = max(node.line - 1, 0)
-    end = len(lines)
-    for other in _siblings(node):
-        if other.line > node.line:
-            end = min(end, other.line - 1)
-    return "\n".join(lines[start:end])
-
-
-_SIBLING_CACHE: dict[pathlib.Path, list[callgraph.Node]] = {}
-
-
-def _siblings(node: callgraph.Node) -> list[callgraph.Node]:
-    """Other routines in the same file, for bounding the source slice."""
-    cached = _SIBLING_CACHE.get(node.file)
-    if cached is None:
-        return []
-    return [n for n in cached if n.key != node.key]
-
-
-def prime_siblings(graph: callgraph.CallGraph) -> None:
-    """Fill the sibling cache from *graph*.
-
-    The cache is module-level because :func:`_source_text` is called once per
-    candidate and re-reading every file for every candidate would make the
-    trace quadratic in file size.
-    """
-    _SIBLING_CACHE.clear()
-    for node in graph.nodes.values():
-        _SIBLING_CACHE.setdefault(node.file, []).append(node)
+    return "\n".join(lines[start:])
 
 
 def _reads_input(text: str) -> bool:
@@ -291,7 +310,7 @@ def trace(graph: callgraph.CallGraph, input_path: pathlib.Path,
             "nothing to match against")
         return result
 
-    prime_siblings(graph)
+    cache = _SourceCache(graph)
 
     name_set = {n.lower() for n in tokens["names"]}
     number_set = set(tokens["numbers"])
@@ -304,7 +323,7 @@ def trace(graph: callgraph.CallGraph, input_path: pathlib.Path,
         return candidates[key]
 
     for key, node in graph.nodes.items():
-        text = _source_text(node)
+        text = cache.text_of(node)
         low_text = text.lower()
 
         # 1. The routine's own name appears in the input.
@@ -336,9 +355,14 @@ def trace(graph: callgraph.CallGraph, input_path: pathlib.Path,
         if _reads_input(low_text):
             cand(key).add("reads", "reads external input", W_READS_INPUT)
 
-        # 5. It is defined in the tree rather than merely referenced.
-        if not node.external:
-            cand(key).add("defined", "source is available", W_DEFINED_HERE)
+    # 5. "Source is available" is a modifier, not evidence. Every routine in
+    #    the graph has source by definition, so scoring it on its own would
+    #    make every routine a candidate and the ranking meaningless. It is
+    #    added only to a routine that already matched something, where it
+    #    breaks a tie in favour of the one that can actually be edited.
+    for c in candidates.values():
+        if not c.node.external:
+            c.add("defined", "source is available", W_DEFINED_HERE)
 
     # 6. Association: a caller or callee of a strong candidate is a candidate.
     #    Done in a second pass so the first pass's scores are final.
@@ -359,7 +383,7 @@ def trace(graph: callgraph.CallGraph, input_path: pathlib.Path,
     #    match -- this is the only evidence there is, and without it every
     #    routine scores the same and the ranking is alphabetical noise.
     readers = [k for k, n in graph.nodes.items()
-               if _reads_input(_source_text(n))]
+               if _reads_input(cache.text_of(n))]
     if readers:
         distance = _distances_from(graph, readers)
         for key, d in distance.items():
@@ -383,11 +407,15 @@ def trace(graph: callgraph.CallGraph, input_path: pathlib.Path,
 
 def _distances_from(graph: callgraph.CallGraph,
                     starts: list[str]) -> dict[str, int]:
-    """Breadth-first distance from any of *starts*, following calls forward."""
+    """Breadth-first distance from any of *starts*, following calls forward.
+
+    ``deque`` rather than a list: ``list.pop(0)`` is O(n), which turns a wide
+    graph into quadratic work for no reason.
+    """
     dist: dict[str, int] = {}
-    queue: list[tuple[str, int]] = [(s, 0) for s in starts]
+    queue: deque[tuple[str, int]] = deque((s, 0) for s in starts)
     while queue:
-        key, d = queue.pop(0)
+        key, d = queue.popleft()
         if key in dist or key not in graph.nodes:
             continue
         dist[key] = d

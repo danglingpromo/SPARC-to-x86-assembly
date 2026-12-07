@@ -238,8 +238,17 @@ def parse_signature(source: str) -> Signature:
                 f"{argname} has no declaration; implicit INTEGER under F77 "
                 f"I-N, which is what the compiler will assume")
         is_array, lo, hi, ext, sym = False, "1", str(PROBE_EXTENT), "", False
+        # Every declaration is consulted, not just the first that mentions the
+        # argument. The common F77 split is
+        #
+        #     REAL A, B
+        #     DIMENSION A(N), B(N)
+        #
+        # and stopping at the REAL line left A and B declared as scalars, so
+        # the generated driver passed a single value where the routine indexed
+        # an array. The type comes from the first non-DIMENSION declaration;
+        # the extent comes from whichever declaration states one.
         for type_word, rest in decls:
-            # Does this declaration mention the argument?
             mentioned = re.search(rf"\b{re.escape(argname)}\b", rest, re.I)
             dim_mentioned = re.search(
                 rf"dimension\b.*\b{re.escape(argname)}\b", rest, re.I)
@@ -251,8 +260,10 @@ def parse_signature(source: str) -> Signature:
             # a float in the generated driver.
             if type_word.lower().strip() != "dimension":
                 kind = _kind_of(type_word)
-            is_array, lo, hi, ext, sym = _is_dimensioned(rest, argname)
-            break
+            found_array, f_lo, f_hi, f_ext, f_sym = _is_dimensioned(
+                rest, argname)
+            if found_array:
+                is_array, lo, hi, ext, sym = (True, f_lo, f_hi, f_ext, f_sym)
         if is_array and sym and not ext:
             # Assumed-size (``S(*)``) and symbolic extents both mean "the size
             # comes from an argument". Bind to the first INTEGER argument that

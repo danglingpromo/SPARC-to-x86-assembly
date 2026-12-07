@@ -69,6 +69,9 @@ how the ranking works:
                     help="write the ranking as YAML here")
     sp.add_argument("--json", action="store_true",
                     help="print the ranking as JSON on stdout")
+    sp.add_argument("--files-only", action="store_true",
+                    help="print just the file paths, one per line, for "
+                         "piping into an editor or a script")
     sp.set_defaults(func=run)
 
 
@@ -168,7 +171,12 @@ def run(args: argparse.Namespace) -> int:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return 2
 
-    if args.json:
+    if args.files_only:
+        # One path per line and nothing else, so the output can be piped
+        # straight into an editor: `f77port trace ... --files-only | xargs vim`.
+        for f in result.files(args.show):
+            print(f)
+    elif args.json:
         print(json.dumps(trace_mod.as_dict(result, show=args.show), indent=2))
     else:
         print(trace_mod.render(result, show=args.show))

@@ -34,7 +34,9 @@ import pathlib
 import re
 
 #: Assignment operators, longest first so ``:=`` is not read as ``=``.
-_ASSIGN = re.compile(r"^([A-Za-z_][\w.-]*)\s*(::=|:=|\?=|\+=|!=|=)\s*(.*)$")
+#: A numeric name is legal: ``1 = old`` is how a ``$(call ...)`` body's
+#: arguments are given defaults.
+_ASSIGN = re.compile(r"^([A-Za-z_0-9][\w.-]*)\s*(::=|:=|\?=|\+=|!=|=)\s*(.*)$")
 
 #: ``include foo.mk bar/*.mk`` and the silent variants.
 _INCLUDE = re.compile(r"^(?:-?include|sinclude)\s+(.*)$")
@@ -517,6 +519,10 @@ def _follow_lib_makefile(word: str, plan: BuildPlan, depth: int,
     plan.includes.append(target)
     for s in sub.sources:
         plan.add_source(s)
+    # A library Makefile may itself link another library, and that one's
+    # sources are just as much part of the program.
+    for lib in sub.libs:
+        plan.add_lib(lib)
     for name in sub.lib_names:
         plan.add_lib_name(name)
     for d in sub.lib_dirs:
@@ -750,10 +756,19 @@ def read_makefile(path: pathlib.Path | str, *, _depth: int = 0,
     # when no rule in this file consumes it. A library Makefile often only
     # declares ``SRC = $(wildcard *.f)`` and leaves the rule to a pattern rule
     # or an included file; without this the library looks empty.
+    #
+    # The same pass picks up ``-L`` and ``-l`` from a variable. ``LIBS = -Llib
+    # -lmath`` is the conventional place for them, and a Makefile whose recipe
+    # is in an included file would otherwise lose every library it links.
     for value in plan.expanded_variables().values():
         for word in value.split():
             if word.endswith(SOURCE_SUFFIXES):
                 _classify_prereq(word, plan)
+            elif word.startswith("-l") and len(word) > 2:
+                plan.add_lib_name(word[2:])
+            elif word.startswith("-L") and len(word) > 2:
+                if word[2:] not in plan.lib_dirs:
+                    plan.lib_dirs.append(word[2:])
 
     return plan
 
