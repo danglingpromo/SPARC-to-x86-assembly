@@ -298,10 +298,15 @@ prog: $(OBJ) libmath/libmath.a
         names = {p.name for p in plan.sources}
         assert "main.f" in names
         assert "spline.f" in names
-        assert "tridiag.f" in names
+        # The library's sources are NOT merged into this plan: libmath is a
+        # separate build with its own root, so its relative paths mean
+        # something different. It is recorded as a sub-makefile and scanned as
+        # its own repo by callgraph.build.
+        assert "tridiag.f" not in names
+        assert any(p.name == "Makefile" for p in plan.submakefiles)
         assert "math" in plan.lib_names
         assert "lapack" in plan.lib_names
-        assert "libmath" in plan.lib_dirs
+        assert any(d.endswith("libmath") for d in plan.lib_dirs)
 
 
 class TestFindMakefile:

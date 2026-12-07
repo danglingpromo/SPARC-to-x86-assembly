@@ -137,7 +137,7 @@ class TestSubMake:
         mf = write(tmp_path, "Makefile",
                    "prog:\n\t$(MAKE) -C lib\n")
         plan = mkparse.read_makefile(mf)
-        assert any(p.name == "a.f" for p in plan.sources)
+        assert any(p.name == "Makefile" for p in plan.submakefiles)
 
     def test_make_long_directory_option(self, tmp_path):
         touch(tmp_path, "lib/a.f")
@@ -145,7 +145,7 @@ class TestSubMake:
         mf = write(tmp_path, "Makefile",
                    "prog:\n\t$(MAKE) --directory=lib\n")
         plan = mkparse.read_makefile(mf)
-        assert any(p.name == "a.f" for p in plan.sources)
+        assert any(p.name == "Makefile" for p in plan.submakefiles)
 
     def test_make_with_explicit_makefile(self, tmp_path):
         touch(tmp_path, "lib/a.f")
@@ -153,7 +153,7 @@ class TestSubMake:
         mf = write(tmp_path, "Makefile",
                    "prog:\n\t$(MAKE) -C lib -f custom.mk\n")
         plan = mkparse.read_makefile(mf)
-        assert any(p.name == "a.f" for p in plan.sources)
+        assert any(p.name == "custom.mk" for p in plan.submakefiles)
 
     def test_missing_submake_directory_is_noted(self, tmp_path):
         mf = write(tmp_path, "Makefile", "prog:\n\t$(MAKE) -C nope\n")
@@ -178,7 +178,7 @@ class TestLibraryMakefile:
         write(tmp_path, "lib/Makefile", "SRC = $(wildcard *.f)\n")
         mf = write(tmp_path, "Makefile", "prog: lib/libx.a\n")
         plan = mkparse.read_makefile(mf)
-        assert any(p.name == "a.f" for p in plan.sources)
+        assert any(p.name == "Makefile" for p in plan.submakefiles)
 
     def test_library_without_a_makefile_is_skipped(self, tmp_path):
         (tmp_path / "lib").mkdir()

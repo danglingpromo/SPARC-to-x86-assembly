@@ -29,6 +29,8 @@ from __future__ import annotations
 import pathlib
 import re
 
+from . import includes
+
 #: Fortran intrinsics. A CALL to one of these is not an edge.
 FORTRAN_INTRINSICS = frozenset("""
 abs achar acos acosd acosh aimag aint all allocated anint any asin asind asinh
@@ -97,9 +99,16 @@ _F_FUNC_USE = re.compile(r"(?<![\w.%])([A-Za-z_]\w*)\s*\(", re.I)
 #: ``EXTERNAL foo, bar`` -- declares a callee without calling it.
 _F_EXTERNAL = re.compile(r"^\s*external\s+(.+)$", re.I)
 
-#: A C function definition: a type, a name, then ``(`` at column 0.
+#: A C function definition: a type, a name, a parameter list, and then either
+#: a body on the same line or nothing (the brace is on the next line).
+#:
+#: The parameter list is matched as a balanced-ish group rather than "anything
+#: up to the end of the line", because a one-line definition has a body after
+#: it: ``int f(int v) { return v; }``. Requiring the line to end at the ``(``
+#: made every one-line function invisible, which is common in small helpers and
+#: in headers.
 _C_DEF = re.compile(
-    r"^[A-Za-z_][\w\s\*]*?\b([A-Za-z_]\w*)\s*\([^;]*$")
+    r"^[A-Za-z_][\w\s\*]*?\b([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(\{.*)?$")
 
 #: A C call: an identifier followed by ``(``.
 _C_CALL = re.compile(r"(?<![\w.>])([A-Za-z_]\w*)\s*\(")
@@ -247,8 +256,16 @@ def _strip_strings(line: str) -> str:
     return "".join(out)
 
 
-def scan_fortran(path: pathlib.Path, text: str | None = None) -> ScanResult:
-    """Find the routines in one Fortran file and what each one calls."""
+def scan_fortran(path: pathlib.Path, text: str | None = None,
+                 resolver=None) -> ScanResult:
+    """Find the routines in one Fortran file and what each one calls.
+
+    *resolver* is an :class:`f77port.includes.Resolver`. When given, every
+    ``INCLUDE 'file'`` is replaced by that file's contents before scanning, so
+    a ``CALL`` written in a shared ``.inc`` is attributed to the routine that
+    includes it. Without it a routine whose calls all live in an include looks
+    like a leaf, which is the "unresolved calls" symptom this exists to fix.
+    """
     res = ScanResult(path)
     if text is None:
         try:
@@ -258,6 +275,9 @@ def scan_fortran(path: pathlib.Path, text: str | None = None) -> ScanResult:
             # caller reports it; the scan returns nothing.
             res.notes.append(f"cannot read {path}: {exc}")
             return res
+
+    if resolver is not None:
+        text = resolver.expand(text, path)
 
     # Free form is signalled by the suffix, and by a ``!`` comment in column 1
     # of a file that otherwise has no fixed-form markers. The suffix is the
@@ -382,8 +402,50 @@ def _c_code_lines(text: str) -> list[tuple[int, str]]:
     return out
 
 
-def scan_c(path: pathlib.Path, text: str | None = None) -> ScanResult:
-    """Find the functions in one C file and what each one calls."""
+#: ``#define NAME(args) body`` -- a function-like macro. A macro that expands
+#: to a call is a call the program makes, and a project that wraps its
+#: arithmetic in macros otherwise looks like it calls nothing.
+_C_MACRO = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(.*)$")
+
+
+def _c_macro_calls(text: str) -> dict[str, list[str]]:
+    """Map each function-like macro to the calls its body makes.
+
+    Only the body is scanned, and only names that are not keywords or library
+    functions are kept. The point is to let a caller of ``CHECK(x)`` inherit
+    the calls ``CHECK`` expands to, so the graph shows the real dependency
+    rather than stopping at a macro name that resolves to nothing.
+    """
+    out: dict[str, list[str]] = {}
+    for line in text.splitlines():
+        m = _C_MACRO.match(line)
+        if not m:
+            continue
+        name, _params, body = m.group(1), m.group(2), m.group(3)
+        calls: list[str] = []
+        for cm in _C_CALL.finditer(body):
+            target = cm.group(1)
+            if target in C_KEYWORDS or target in C_LIBRARY:
+                continue
+            if target == name:
+                continue
+            if target not in calls:
+                calls.append(target)
+        if calls:
+            out[name] = calls
+    return out
+
+
+def scan_c(path: pathlib.Path, text: str | None = None,
+           resolver=None) -> ScanResult:
+    """Find the functions in one C file and what each one calls.
+
+    *resolver* is an :class:`f77port.includes.Resolver`. When given, quoted
+    ``#include "local.h"`` lines are replaced by the header's contents, so an
+    ``inline`` function or a macro defined in a shared header is visible. An
+    angle-bracket include is never followed: reading ``/usr/include`` would add
+    thousands of routines that are not part of the program.
+    """
     res = ScanResult(path)
     if text is None:
         try:
@@ -392,22 +454,33 @@ def scan_c(path: pathlib.Path, text: str | None = None) -> ScanResult:
             res.notes.append(f"cannot read {path}: {exc}")
             return res
 
+    if resolver is not None:
+        text = resolver.expand(text, path)
+
+    # A macro that expands to a call is a call. Collected first so a caller of
+    # the macro can inherit its targets.
+    macros = _c_macro_calls(text)
+
     lines = _c_code_lines(text)
     current: Routine | None = None
     depth = 0
     pending: tuple[str, int] | None = None
 
     for lineno, line in lines:
-        # A definition is a name followed by ``(`` at the start of a line, with
-        # no semicolon before the brace. Prototypes end in ``;`` and are not
-        # definitions, so they are skipped.
+        # A definition is a name followed by a parameter list, with no
+        # semicolon before the brace. A prototype ends in ``;`` and is skipped.
+        # The brace may be on the same line, so a one-line function is a
+        # definition too.
         if current is None:
             m = _C_DEF.match(line)
             if m and not line.rstrip().endswith(";"):
                 name = m.group(1)
                 if name not in C_KEYWORDS:
                     pending = (name, lineno)
-        if pending is not None and "{" in line:
+
+        # Open a pending definition as soon as its brace appears, whether that
+        # is this line or a later one.
+        if current is None and pending is not None and "{" in line:
             name, start = pending
             current = Routine(name, "c", path, start)
             current.signature = line.strip()
@@ -423,6 +496,12 @@ def scan_c(path: pathlib.Path, text: str | None = None) -> ScanResult:
                 if name == current.name:
                     continue
                 current.add_call(name)
+                # A macro call stands for the calls its body makes. Recording
+                # both keeps the macro visible and makes the real dependency
+                # reachable, instead of stopping at a name that resolves to
+                # nothing.
+                for target in macros.get(name, ()):
+                    current.add_call(target)
             depth += line.count("{") - line.count("}")
             if depth <= 0 and "}" in line:
                 current = None
@@ -437,8 +516,16 @@ def scan_c(path: pathlib.Path, text: str | None = None) -> ScanResult:
 
 
 def language_of(path: pathlib.Path) -> str | None:
-    """``"fortran"``, ``"c"``, or None if this file is not source we scan."""
+    """``"fortran"``, ``"c"``, or None if this file is not source we scan.
+
+    An include file is None. A ``.inc`` or ``.h`` is not a translation unit:
+    scanning it standalone would invent a routine for every declaration block
+    and credit it with calls it does not make. Its contents are read through
+    the file that includes it, which is where the calls actually belong.
+    """
     suffix = path.suffix
+    if suffix in includes.INCLUDE_SUFFIXES:
+        return None
     if suffix in FORTRAN_SUFFIXES:
         return "fortran"
     if suffix in C_SUFFIXES:
@@ -446,11 +533,15 @@ def language_of(path: pathlib.Path) -> str | None:
     return None
 
 
-def scan_file(path: pathlib.Path) -> ScanResult:
-    """Scan one file, choosing the scanner by suffix."""
+def scan_file(path: pathlib.Path, resolver=None) -> ScanResult:
+    """Scan one file, choosing the scanner by suffix.
+
+    *resolver* is passed through so an ``INCLUDE`` or a quoted ``#include`` is
+    inlined before scanning.
+    """
     lang = language_of(path)
     if lang == "fortran":
-        return scan_fortran(path)
+        return scan_fortran(path, resolver=resolver)
     if lang == "c":
-        return scan_c(path)
+        return scan_c(path, resolver=resolver)
     return ScanResult(path)

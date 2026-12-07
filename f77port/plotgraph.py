@@ -53,29 +53,50 @@ class PlotError(RuntimeError):
 def _layers(graph: callgraph.CallGraph) -> dict[str, int]:
     """Assign each node a row: 0 for a root, else 1 + the deepest caller.
 
-    Longest-path layering, computed with a topological sweep. A cycle (mutual
-    recursion) would make the sweep non-terminating, so a node already on the
-    current path keeps the layer it has -- the graph is drawn, not proven
-    acyclic.
+    Longest-path layering, computed iteratively. The recursive form blew the
+    interpreter's stack on a real tree: 20k routines with a deep call chain is
+    a RecursionError, and the page then failed to generate at all.
+
+    A cycle (mutual recursion) would make the sweep non-terminating, so a node
+    already on the current path keeps the layer it has -- the graph is drawn,
+    not proven acyclic.
     """
     layer: dict[str, int] = {}
-    visiting: set[str] = set()
+    #: Nodes whose callers are all resolved, so their layer is final.
+    done: set[str] = set()
 
-    def visit(key: str) -> int:
-        if key in layer:
-            return layer[key]
-        if key in visiting:
-            # A cycle. Break it at the current depth rather than recursing.
-            return 0
-        visiting.add(key)
-        callers = graph.nodes[key].callers
-        depth = 0 if not callers else 1 + max(visit(c) for c in callers)
-        visiting.discard(key)
-        layer[key] = depth
-        return depth
-
-    for key in graph.nodes:
-        visit(key)
+    for start in graph.nodes:
+        if start in done:
+            continue
+        # Explicit stack of (node, callers still to visit).
+        stack: list[tuple[str, list[str]]] = [(start, list(graph.nodes[start].callers))]
+        on_path: set[str] = {start}
+        while stack:
+            key, pending = stack[-1]
+            if key in done:
+                stack.pop()
+                on_path.discard(key)
+                continue
+            # Drop callers already resolved; a caller on the current path is a
+            # cycle and contributes 0 rather than recursing.
+            remaining = [c for c in pending if c not in done and c not in on_path]
+            if remaining:
+                pending.remove(remaining[0])
+                nxt = remaining[0]
+                stack.append((nxt, list(graph.nodes[nxt].callers)))
+                on_path.add(nxt)
+                continue
+            callers = graph.nodes[key].callers
+            depth = 0
+            for c in callers:
+                if c in layer:
+                    depth = max(depth, layer[c] + 1)
+                # A caller not in layer is on the current path: a cycle, and
+                # it contributes nothing.
+            layer[key] = depth
+            done.add(key)
+            on_path.discard(key)
+            stack.pop()
     return layer
 
 
@@ -226,9 +247,119 @@ def _edge_traces(graph: callgraph.CallGraph,
 # ---------------------------------------------------------------------------
 
 
-def _html(fig: dict, title: str, plotly_src: str) -> str:
-    """Wrap a plotly figure in a page that renders it on load."""
+#: Above this many nodes the page renders one neighbourhood at a time instead
+#: of the whole graph. plotly draws every point on every frame, so 20k nodes is
+#: minutes of layout and a page that cannot be panned. The threshold is where
+#: the whole-graph view stops being usable, not where it stops working.
+FOCUS_THRESHOLD = 400
+
+#: How many hops from the focused routine to include. Two is enough to see a
+#: routine, its callers and its callees without pulling in the whole tree.
+FOCUS_DEPTH = 2
+
+#: How many neighbours to draw per focused routine. A hub called by 500
+#: routines would otherwise redraw the same problem one level down.
+FOCUS_FANOUT = 40
+
+
+def _neighbourhood(graph: callgraph.CallGraph, key: str,
+                   depth: int = FOCUS_DEPTH,
+                   fanout: int = FOCUS_FANOUT) -> set[str]:
+    """The nodes within *depth* hops of *key*, capped at *fanout* per hop.
+
+    Both directions are followed: a caller is as interesting as a callee when
+    the question is "what could have produced this number".
+    """
+    seen = {key}
+    frontier = [key]
+    for _ in range(depth):
+        nxt: list[str] = []
+        for k in frontier:
+            node = graph.nodes.get(k)
+            if node is None:
+                continue
+            neighbours = list(node.callers)
+            for edge in graph.edges:
+                if edge.src == k:
+                    neighbours.extend(edge.targets)
+            for n in neighbours[:fanout]:
+                if n in graph.nodes and n not in seen:
+                    seen.add(n)
+                    nxt.append(n)
+        frontier = nxt
+        if not frontier:
+            break
+    return seen
+
+
+def _subgraph(graph: callgraph.CallGraph, keys: set[str]) -> callgraph.CallGraph:
+    """A graph holding only *keys* and the edges between them."""
+    sub = callgraph.CallGraph()
+    for k in keys:
+        node = graph.nodes[k]
+        sub.nodes[k] = node
+        sub._by_name.setdefault(node.name.lower(), []).append(k)
+    for edge in graph.edges:
+        if edge.src in keys and (not edge.resolved
+                                 or any(t in keys for t in edge.targets)):
+            sub.edges.append(edge)
+    sub.repos = graph.repos
+    return sub
+
+
+def _focus_payload(graph: callgraph.CallGraph) -> dict:
+    """Per-routine figures, built lazily in the browser.
+
+    Only the node list and the adjacency are shipped; the figure for a routine
+    is computed when it is selected. Shipping 20k pre-built figures would be a
+    larger file than the graph itself.
+    """
+    nodes = []
+    for key, node in graph.nodes.items():
+        nodes.append({
+            "k": key,
+            "n": node.name,
+            "l": node.lang,
+            "f": node.file.name,
+            "ln": node.line,
+            "r": node.repo,
+            "c": len(node.callers),
+        })
+    edges = []
+    for edge in graph.edges:
+        if edge.resolved:
+            for t in edge.targets:
+                edges.append([edge.src, t, 1])
+        else:
+            edges.append([edge.src, edge.dst_name, 0])
+    return {"nodes": nodes, "edges": edges}
+
+
+def _html(fig: dict, title: str, plotly_src: str,
+          focus: dict | None = None) -> str:
+    """Wrap a plotly figure in a page that renders it on load.
+
+    When *focus* is given the page is a browser instead of a single picture:
+    a search box, a list of routines, and one neighbourhood drawn at a time.
+    That is the only way a 20k-routine graph is usable -- plotly draws every
+    point on every frame, so the whole graph at once is minutes of layout.
+    """
     payload = json.dumps(fig)
+    focus_js = ""
+    # The panel markup is emitted only in focus mode. Emitting it always and
+    # hiding it with CSS left a search box in the DOM of a small graph's page,
+    # which is dead weight and makes the two modes indistinguishable to a
+    # reader of the file.
+    panel_html = ""
+    if focus is not None:
+        focus_js = _FOCUS_JS.replace("__DATA__", json.dumps(focus))
+        panel_html = """\
+<div id="panel">
+  <div id="hint">Type to find a routine, then click one to draw its
+    neighbourhood.</div>
+  <input id="q" placeholder="routine name...">
+  <ul id="list"></ul>
+</div>"""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -244,6 +375,18 @@ def _html(fig: dict, title: str, plotly_src: str) -> str:
   .legend span {{ display: inline-block; margin-right: 12px; }}
   .swatch {{ display: inline-block; width: 10px; height: 10px;
              border-radius: 50%; margin-right: 4px; }}
+  #panel {{ position: fixed; top: 8px; right: 8px; width: 320px;
+            max-height: 90vh; overflow: auto; font-size: 12px;
+            background: rgba(255,255,255,.96); padding: 8px 10px;
+            border: 1px solid #ddd; border-radius: 4px; }}
+  #panel input {{ width: 100%; box-sizing: border-box; padding: 4px;
+                  margin-bottom: 6px; }}
+  #panel ul {{ list-style: none; margin: 0; padding: 0; }}
+  #panel li {{ padding: 3px 4px; cursor: pointer; border-radius: 3px; }}
+  #panel li:hover {{ background: #eef; }}
+  #panel li.sel {{ background: #dde; font-weight: 600; }}
+  #panel .meta {{ color: #666; }}
+  #hint {{ color: #666; margin-bottom: 6px; }}
 </style>
 </head>
 <body>
@@ -254,13 +397,164 @@ def _html(fig: dict, title: str, plotly_src: str) -> str:
   <span style="color:#c62828">&#8942; unresolved call</span>
 </div>
 <div id="plot"></div>
+{panel_html}
 <script>
   var fig = {payload};
   Plotly.newPlot("plot", fig.data, fig.layout,
                  {{responsive: true, displaylogo: false}});
 </script>
+<script>
+{focus_js}
+</script>
 </body>
 </html>
+"""
+
+
+#: The focus browser. Kept as a template so the Python stays readable; the
+#: only substitution is the data payload.
+_FOCUS_JS = r"""
+(function () {
+  var DATA = __DATA__;
+  var byKey = {};
+  DATA.nodes.forEach(function (n) { byKey[n.k] = n; });
+  var out = {}, inn = {};
+  DATA.edges.forEach(function (e) {
+    (out[e[0]] = out[e[0]] || []).push(e);
+    if (e[2]) (inn[e[1]] = inn[e[1]] || []).push(e);
+  });
+
+  var DEPTH = 2, FANOUT = 40;
+  var COLOURS = {fortran: "#1f77b4", c: "#ff7f0e", external: "#9e9e9e"};
+
+  function neighbourhood(key) {
+    var seen = {}; seen[key] = 1;
+    var frontier = [key];
+    for (var d = 0; d < DEPTH; d++) {
+      var next = [];
+      frontier.forEach(function (k) {
+        var ns = [];
+        (inn[k] || []).forEach(function (e) { ns.push(e[0]); });
+        (out[k] || []).forEach(function (e) { if (e[2]) ns.push(e[1]); });
+        ns.slice(0, FANOUT).forEach(function (n) {
+          if (byKey[n] && !seen[n]) { seen[n] = 1; next.push(n); }
+        });
+      });
+      frontier = next;
+      if (!frontier.length) break;
+    }
+    return seen;
+  }
+
+  function draw(key) {
+    var keys = neighbourhood(key);
+    var list = Object.keys(keys);
+    // Layered layout, computed here so the picture is deterministic.
+    var layer = {}, depth = {};
+    list.forEach(function (k) { depth[k] = 0; });
+    for (var pass = 0; pass < 8; pass++) {
+      var changed = false;
+      list.forEach(function (k) {
+        var callers = (inn[k] || []).map(function (e) { return e[0]; })
+          .filter(function (c) { return keys[c]; });
+        var d = 0;
+        callers.forEach(function (c) { d = Math.max(d, (depth[c] || 0) + 1); });
+        if (d !== depth[k]) { depth[k] = d; changed = true; }
+      });
+      if (!changed) break;
+    }
+    var rows = {};
+    list.forEach(function (k) { (rows[depth[k]] = rows[depth[k]] || []).push(k); });
+    var pos = {};
+    Object.keys(rows).forEach(function (d) {
+      var row = rows[d].sort();
+      var w = (row.length - 1);
+      row.forEach(function (k, i) { pos[k] = [i - w / 2, -d]; });
+    });
+
+    var xs = [], ys = [], text = [], hover = [], colour = [], size = [];
+    list.forEach(function (k) {
+      var n = byKey[k], p = pos[k];
+      xs.push(p[0]); ys.push(p[1]); text.push(n.n);
+      hover.push("<b>" + n.n + "</b><br>" + n.l + "<br>" + n.f + ":" + n.ln +
+                 "<br>repo: " + n.r + "<br>callers: " + n.c);
+      colour.push(COLOURS[n.l] || COLOURS.external);
+      size.push(12 + Math.min(n.c, 8) * 3);
+    });
+
+    var sx = [], sy = [], dx = [], dy = [], lx = [], ly = [], lt = [];
+    DATA.edges.forEach(function (e) {
+      if (!keys[e[0]]) return;
+      if (e[2]) {
+        if (!keys[e[1]]) return;
+        sx.push(pos[e[0]][0], pos[e[1]][0], null);
+        sy.push(pos[e[0]][1], pos[e[1]][1], null);
+      } else {
+        var tip = pos[e[0]][1] - 0.6;
+        dx.push(pos[e[0]][0], pos[e[0]][0], null);
+        dy.push(pos[e[0]][1], tip, null);
+        lx.push(pos[e[0]][0]); ly.push(tip - 0.12); lt.push(e[1]);
+      }
+    });
+
+    var traces = [];
+    if (sx.length) traces.push({type: "scatter", mode: "lines", x: sx, y: sy,
+      line: {width: 1, color: "#888"}, hoverinfo: "none", name: "call"});
+    if (dx.length) {
+      traces.push({type: "scatter", mode: "lines", x: dx, y: dy,
+        line: {width: 1, color: "#c62828", dash: "dot"},
+        hoverinfo: "none", name: "unresolved call"});
+      traces.push({type: "scatter", mode: "text", x: lx, y: ly, text: lt,
+        textposition: "middle center",
+        textfont: {size: 10, color: "#c62828"},
+        hoverinfo: "none", showlegend: false});
+    }
+    traces.push({type: "scatter", mode: "markers+text", x: xs, y: ys,
+      text: text, textposition: "bottom center", hovertext: hover,
+      hoverinfo: "text", showlegend: false,
+      marker: {size: size, color: colour,
+               line: {width: 1, color: "#333"}}});
+
+    Plotly.react("plot", traces, {
+      title: {text: byKey[key].n + "  <sup>" + list.length + " routines within " +
+                     DEPTH + " hops</sup>"},
+      showlegend: true, hovermode: "closest",
+      xaxis: {visible: false}, yaxis: {visible: false},
+      margin: {l: 20, r: 20, t: 60, b: 20}, plot_bgcolor: "#fff"
+    }, {responsive: true, displaylogo: false});
+  }
+
+  var panel = document.getElementById("panel");
+  var q = document.getElementById("q");
+  var ul = document.getElementById("list");
+  panel.style.display = "block";
+
+  function renderList(filter) {
+    var f = (filter || "").toLowerCase();
+    var hits = DATA.nodes.filter(function (n) {
+      return !f || n.n.toLowerCase().indexOf(f) >= 0;
+    }).sort(function (a, b) { return b.c - a.c || a.n.localeCompare(b.n); })
+      .slice(0, 200);
+    ul.innerHTML = "";
+    hits.forEach(function (n) {
+      var li = document.createElement("li");
+      li.innerHTML = n.n + ' <span class="meta">' + n.f + ":" + n.ln + "</span>";
+      li.onclick = function () {
+        Array.prototype.forEach.call(ul.children,
+          function (c) { c.classList.remove("sel"); });
+        li.classList.add("sel");
+        draw(n.k);
+      };
+      ul.appendChild(li);
+    });
+  }
+
+  q.addEventListener("input", function () { renderList(q.value); });
+  renderList("");
+  // Start on the busiest routine so the page is not blank.
+  var busiest = DATA.nodes.slice().sort(function (a, b) { return b.c - a.c; })[0];
+  if (busiest) draw(busiest.k);
+})();
 """
 
 
@@ -307,14 +601,23 @@ def write_html(graph: callgraph.CallGraph, out: pathlib.Path,
     *plotly_cdn* overrides the default CDN URL, for a machine that mirrors it
     internally. ``plotly_js`` wins when both are given.
     """
-    fig = figure(graph, title)
+    # A graph too large to draw at once gets the focus browser instead. plotly
+    # draws every point on every frame, so 20k nodes is minutes of layout and a
+    # page that cannot be panned; one neighbourhood at a time is usable.
+    focus = None
+    if len(graph.nodes) > FOCUS_THRESHOLD:
+        focus = _focus_payload(graph)
+        fig = {"data": [], "layout": {}}
+    else:
+        fig = figure(graph, title)
+
     if plotly_js is not None:
         js = pathlib.Path(plotly_js).read_text(errors="replace")
         src = "data:text/javascript;base64," + _b64(js)
     else:
         src = plotly_cdn or PLOTLY_CDN
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(_html(fig, title, src))
+    out.write_text(_html(fig, title, src, focus=focus))
     return out
 
 

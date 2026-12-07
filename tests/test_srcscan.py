@@ -296,12 +296,17 @@ class TestDispatch:
     @pytest.mark.parametrize("name,lang", [
         ("a.f", "fortran"), ("a.F", "fortran"), ("a.f90", "fortran"),
         ("a.for", "fortran"), ("a.f77", "fortran"),
-        ("a.c", "c"), ("a.h", "c"), ("a.cpp", "c"), ("a.cc", "c"),
+        ("a.c", "c"), ("a.cpp", "c"), ("a.cc", "c"),
     ])
     def test_language_of(self, tmp_path, name, lang):
         assert srcscan.language_of(pathlib.Path(name)) == lang
 
-    @pytest.mark.parametrize("name", ["a.py", "a.txt", "a.s", "a.o", "a.md"])
+    @pytest.mark.parametrize("name", [
+        "a.py", "a.txt", "a.s", "a.o", "a.md",
+        # An include file is not a translation unit: scanning it standalone
+        # would invent a routine for every declaration block.
+        "a.h", "a.inc", "a.hpp", "a.hh",
+    ])
     def test_unknown_suffix(self, name):
         assert srcscan.language_of(pathlib.Path(name)) is None
 

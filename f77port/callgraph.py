@@ -30,7 +30,7 @@ from __future__ import annotations
 import pathlib
 from collections import deque
 
-from . import mkparse, srcscan
+from . import includes, mkparse, srcscan
 
 #: How many files a single scan will read before giving up. A tree with more
 #: than this is not a port candidate; it is a filesystem, and the tool should
@@ -325,6 +325,13 @@ def build(roots: list[pathlib.Path], *, follow_makefile: bool = True,
     graph = CallGraph()
     seen_files: set[pathlib.Path] = set()
     scanned_dirs: set[pathlib.Path] = set()
+    #: -I directories collected from every Makefile read so far. An INCLUDE
+    #: that is not beside the file doing the including is found here.
+    include_dirs: list[pathlib.Path] = []
+
+    def resolver_for(directory: pathlib.Path) -> includes.Resolver:
+        """A resolver that searches the file's own directory, then -I, then root."""
+        return includes.Resolver(search_dirs=include_dirs, root=directory)
 
     def scan_dir(directory: pathlib.Path, repo: str,
                  only: list[pathlib.Path] | None = None) -> None:
@@ -333,16 +340,26 @@ def build(roots: list[pathlib.Path], *, follow_makefile: bool = True,
             return
         scanned_dirs.add(resolved)
         files = only if only is not None else _walk_sources(directory, limit)
+        resolver = resolver_for(directory)
         for f in files:
             rf = f.resolve()
             if rf in seen_files:
                 continue
             seen_files.add(rf)
             try:
-                result = srcscan.scan_file(rf)
+                result = srcscan.scan_file(rf, resolver=resolver)
             except OSError as exc:
                 graph.notes.append(f"cannot read {rf}: {exc}")
                 continue
+            # One note per missing name, not per including file. A shared
+            # header that is absent is absent for every file that includes it,
+            # and repeating the warning once per file buries the rest of the
+            # report.
+            for name, including in resolver.missing:
+                note = f"unresolved include {name!r} (first seen in {including.name})"
+                if not any(n.startswith(f"unresolved include {name!r}")
+                           for n in graph.notes):
+                    graph.notes.append(note)
             graph.files.append(rf)
             for note in result.notes:
                 graph.notes.append(note)
@@ -362,6 +379,14 @@ def build(roots: list[pathlib.Path], *, follow_makefile: bool = True,
                     plan = mkparse.read_makefile(mf)
                 except mkparse.MakeError as exc:
                     graph.notes.append(f"{mf}: {exc}")
+
+        # -I directories are collected before any file is scanned, so an
+        # INCLUDE in the first file already resolves against them.
+        if plan is not None:
+            for d in plan.include_dirs:
+                p = pathlib.Path(d)
+                if p.is_dir() and p not in include_dirs:
+                    include_dirs.append(p)
 
         graph.repos.append(_repo_entry(root.name or str(root), root,
                                        "makefile" if plan else "tree", plan))
@@ -397,8 +422,64 @@ def build(roots: list[pathlib.Path], *, follow_makefile: bool = True,
                     graph.repos.append(
                         _repo_entry(parent.name, parent, "lib", None))
                     scan_dir(parent, parent.name)
+        elif plan is not None and plan.submakefiles:
+            # A top-level Makefile that only recurses has no sources of its
+            # own. Walking the tree here would scan every subdirectory as one
+            # flat repo, which loses the per-library attribution and can pick
+            # up files the build never compiles. The sub-makes are the build.
+            pass
         else:
             scan_dir(root, root.name or str(root))
+
+        # A sub-make is a separate build with its own root, so it is scanned
+        # as its own repo. This is what makes a project laid out as `main/`,
+        # `liba/`, `libb/` with a top-level Makefile that only recurses
+        # reachable at all: without it the graph held one routine and every
+        # call into the libraries was unresolved.
+        #
+        # Deliberately outside the `plan.sources` branch: a Makefile whose
+        # only job is `$(MAKE) -C main` has no sources, and nesting this
+        # inside that branch meant the recursion was never followed.
+        for sub_mf in (plan.submakefiles if plan is not None else []):
+            sub_root = sub_mf.parent
+            if sub_root.resolve() == root.resolve():
+                continue
+            try:
+                sub_plan = mkparse.read_makefile(sub_mf)
+            except mkparse.MakeError as exc:
+                graph.notes.append(f"{sub_mf}: {exc}")
+                continue
+            for d in sub_plan.include_dirs:
+                p = pathlib.Path(d)
+                if p.is_dir() and p not in include_dirs:
+                    include_dirs.append(p)
+            graph.repos.append(
+                _repo_entry(sub_root.name, sub_root, "submake", sub_plan))
+            if sub_plan.sources:
+                scan_dir(sub_root, sub_root.name, only=sub_plan.sources)
+            else:
+                scan_dir(sub_root, sub_root.name)
+            # The sub-make's own -L directories are where its libraries live.
+            # `main/Makefile` linking `-L../liba -la` is the normal layout, and
+            # without this the library is a name with no routines behind it --
+            # the exact "unresolved calls" symptom this feature exists to fix.
+            for libdir in sub_plan.lib_dirs:
+                p = pathlib.Path(libdir)
+                if not p.is_absolute():
+                    p = sub_root / p
+                if p.is_dir():
+                    graph.repos.append(_repo_entry(p.name, p, "libdir", None))
+                    scan_dir(p, p.name)
+            for lib in sub_plan.libs:
+                parent = lib.parent
+                if parent.resolve() != sub_root.resolve() and parent.is_dir():
+                    graph.repos.append(
+                        _repo_entry(parent.name, parent, "lib", None))
+                    scan_dir(parent, parent.name)
+            for note in sub_plan.notes:
+                graph.notes.append(f"{sub_mf.name}: {note}")
+            for u in sub_plan.unresolved:
+                graph.notes.append(f"{sub_mf.name}: unresolved {u}")
 
     for extra in extra_dirs or []:
         extra = pathlib.Path(extra)

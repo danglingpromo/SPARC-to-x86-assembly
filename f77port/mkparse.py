@@ -95,6 +95,15 @@ class BuildPlan:
         self.libs: list[pathlib.Path] = []
         self.lib_names: list[str] = []
         self.lib_dirs: list[str] = []
+        #: ``-I`` directories, resolved against this Makefile's root. This is
+        #: where a project keeps its ``.inc`` and ``.h`` files, so it is the
+        #: authority on where the scanner should look for an include.
+        self.include_dirs: list[str] = []
+        #: Makefiles reached through ``$(MAKE) -C dir`` or a library
+        #: prerequisite. They are *not* merged into ``sources``: a sub-make is
+        #: a separate build with its own root, so its relative paths mean
+        #: something different. The caller scans each as its own repo.
+        self.submakefiles: list[pathlib.Path] = []
         self.unresolved: list[str] = []
         self.notes: list[str] = []
 
@@ -111,6 +120,42 @@ class BuildPlan:
     def add_lib_name(self, name: str) -> None:
         if name not in self.lib_names:
             self.lib_names.append(name)
+
+    def add_lib_dir(self, directory: str) -> None:
+        """Record a ``-L`` directory, resolved against this Makefile's root.
+
+        A relative ``-L`` is relative to the Makefile that wrote it. Storing it
+        verbatim meant ``-L../liba`` in ``main/Makefile`` was later resolved
+        against the top of the tree, where it points at nothing.
+        """
+        p = pathlib.Path(directory)
+        if not p.is_absolute():
+            p = self.root / p
+        try:
+            p = p.resolve()
+        except OSError:
+            pass
+        text = str(p)
+        if text not in self.lib_dirs:
+            self.lib_dirs.append(text)
+
+    def add_include_dir(self, directory: str) -> None:
+        """Record an ``-I`` directory, resolved against this Makefile's root.
+
+        A relative ``-I`` is relative to the Makefile that wrote it, for the
+        same reason ``-L`` is: ``-I../include`` in ``main/Makefile`` means
+        ``main/../include``, not ``<top>/../include``.
+        """
+        p = pathlib.Path(directory)
+        if not p.is_absolute():
+            p = self.root / p
+        try:
+            p = p.resolve()
+        except OSError:
+            pass
+        text = str(p)
+        if text not in self.include_dirs:
+            self.include_dirs.append(text)
 
     def value(self, name: str) -> str:
         """The fully expanded value of *name*.
@@ -516,18 +561,10 @@ def _follow_lib_makefile(word: str, plan: BuildPlan, depth: int,
     except MakeError as exc:
         plan.notes.append(f"library makefile {target}: {exc}")
         return
-    plan.includes.append(target)
-    for s in sub.sources:
-        plan.add_source(s)
-    # A library Makefile may itself link another library, and that one's
-    # sources are just as much part of the program.
-    for lib in sub.libs:
-        plan.add_lib(lib)
-    for name in sub.lib_names:
-        plan.add_lib_name(name)
-    for d in sub.lib_dirs:
-        if d not in plan.lib_dirs:
-            plan.lib_dirs.append(d)
+    # Recorded, not merged: the library's sources and -L paths are relative to
+    # the library's own directory. The caller scans it as its own repo.
+    if target not in plan.submakefiles:
+        plan.submakefiles.append(target)
     plan.unresolved.extend(sub.unresolved)
     plan.notes.extend(sub.notes)
 
@@ -588,16 +625,13 @@ def _follow_submake(recipe: str, plan: BuildPlan, depth: int,
         plan.notes.append(f"sub-make {target}: {exc}")
         return
 
-    plan.includes.append(target)
-    for s in sub.sources:
-        plan.add_source(s)
-    for lib in sub.libs:
-        plan.add_lib(lib)
-    for name in sub.lib_names:
-        plan.add_lib_name(name)
-    for d in sub.lib_dirs:
-        if d not in plan.lib_dirs:
-            plan.lib_dirs.append(d)
+    # The sub-make is recorded, not merged. Its sources are relative to its
+    # own directory, and its -L paths are relative to that directory too, so
+    # folding them into this plan would resolve them against the wrong root.
+    # The caller scans each sub-makefile as its own repo, which is also what
+    # makes the report able to say which library a routine came from.
+    if target not in plan.submakefiles:
+        plan.submakefiles.append(target)
     plan.unresolved.extend(sub.unresolved)
     plan.notes.extend(sub.notes)
 
@@ -672,7 +706,16 @@ def read_makefile(path: pathlib.Path | str, *, _depth: int = 0,
                 if word.startswith("-l") and len(word) > 2:
                     plan.add_lib_name(word[2:])
                 elif word.startswith("-L") and len(word) > 2:
-                    plan.lib_dirs.append(word[2:])
+                    # A relative -L is relative to the Makefile that wrote it,
+                    # not to the top of the tree. Recording it verbatim meant
+                    # `-L../liba` in main/Makefile resolved against the root
+                    # and pointed at a directory that does not exist.
+                    plan.add_lib_dir(word[2:])
+                elif word.startswith("-I") and len(word) > 2:
+                    # -I is where the .inc and .h files live. The scanner
+                    # needs it to resolve an INCLUDE that is not beside the
+                    # file doing the including.
+                    plan.add_include_dir(word[2:])
                 elif word.endswith(LIB_SUFFIXES):
                     _classify_prereq(word, plan)
             # A recursive make is how a project builds its libraries. The
@@ -707,8 +750,16 @@ def read_makefile(path: pathlib.Path | str, *, _depth: int = 0,
                 for name in sub.lib_names:
                     plan.add_lib_name(name)
                 for d in sub.lib_dirs:
-                    if d not in plan.lib_dirs:
-                        plan.lib_dirs.append(d)
+                    plan.add_lib_dir(d)
+                for d in sub.include_dirs:
+                    plan.add_include_dir(d)
+                # A sub-make reached from an included file is still a
+                # sub-make. Dropping it here meant a project whose top-level
+                # Makefile only does `include build.mk` lost every library
+                # build.mk recursed into.
+                for sm in sub.submakefiles:
+                    if sm not in plan.submakefiles:
+                        plan.submakefiles.append(sm)
                 plan.unresolved.extend(sub.unresolved)
                 plan.notes.extend(sub.notes)
             continue
@@ -767,8 +818,9 @@ def read_makefile(path: pathlib.Path | str, *, _depth: int = 0,
             elif word.startswith("-l") and len(word) > 2:
                 plan.add_lib_name(word[2:])
             elif word.startswith("-L") and len(word) > 2:
-                if word[2:] not in plan.lib_dirs:
-                    plan.lib_dirs.append(word[2:])
+                plan.add_lib_dir(word[2:])
+            elif word.startswith("-I") and len(word) > 2:
+                plan.add_include_dir(word[2:])
 
     return plan
 

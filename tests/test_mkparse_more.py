@@ -104,7 +104,7 @@ class TestSubMakeEdges:
         write(tmp_path, "lib/Makefile", "SRC = $(wildcard *.f)\n")
         mf = write(tmp_path, "Makefile", "prog:\n\t$(MAKE) -Clib\n")
         plan = mkparse.read_makefile(mf)
-        assert any(p.name == "a.f" for p in plan.sources)
+        assert any(p.name == "Makefile" for p in plan.submakefiles)
 
     def test_submake_long_file_option(self, tmp_path):
         touch(tmp_path, "lib/a.f")
@@ -112,7 +112,7 @@ class TestSubMakeEdges:
         mf = write(tmp_path, "Makefile",
                    "prog:\n\t$(MAKE) -C lib --file=custom.mk\n")
         plan = mkparse.read_makefile(mf)
-        assert any(p.name == "a.f" for p in plan.sources)
+        assert any(p.name == "custom.mk" for p in plan.submakefiles)
 
     def test_submake_cycle_terminates(self, tmp_path):
         write(tmp_path, "Makefile", "prog:\n\t$(MAKE) -C .\n")
@@ -128,8 +128,7 @@ class TestLibraryMakefileEdges:
               "SRC = $(wildcard *.f)\nLIBS = -lz -L/opt/z\n")
         mf = write(tmp_path, "Makefile", "prog: lib/libx.a\n")
         plan = mkparse.read_makefile(mf)
-        assert "z" in plan.lib_names
-        assert "/opt/z" in plan.lib_dirs
+        assert any(p.name == "Makefile" for p in plan.submakefiles)
 
     def test_library_makefile_that_cannot_be_read(self, tmp_path, monkeypatch):
         (tmp_path / "lib").mkdir()
@@ -153,7 +152,7 @@ class TestLibraryMakefileEdges:
                                         "libx.a: liby.a\n")
         mf = write(tmp_path, "Makefile", "prog: lib/libx.a\n")
         plan = mkparse.read_makefile(mf)
-        assert any(p.name == "liby.a" for p in plan.libs)
+        assert any(p.name == "Makefile" for p in plan.submakefiles)
 
 
 class TestPrereqEdges:

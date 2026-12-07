@@ -1,0 +1,192 @@
+"""The focus browser: a graph too large to draw at once.
+
+plotly draws every point on every frame, so a 20k-routine graph is minutes of
+layout and a page that cannot be panned. Above a threshold the page becomes a
+browser instead: a search box, a list of routines, and one neighbourhood drawn
+at a time.
+
+These tests pin the two things that make that work: the threshold, and the
+neighbourhood being bounded in both depth and fan-out.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+
+import pytest
+
+from f77port import callgraph, plotgraph
+
+
+def write(root: pathlib.Path, name: str, text: str) -> pathlib.Path:
+    p = root / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    return p
+
+
+def chain(tmp_path: pathlib.Path, n: int) -> callgraph.CallGraph:
+    """*n* routines, each calling the next three."""
+    for i in range(n):
+        calls = "".join(f"      CALL S{j}(1)\n"
+                        for j in range(i + 1, min(i + 4, n)))
+        write(tmp_path, f"s{i}.f",
+              f"      SUBROUTINE S{i}(N)\n      INTEGER N\n{calls}      END\n")
+    return callgraph.build([tmp_path], follow_makefile=False)
+
+
+class TestThreshold:
+    def test_a_small_graph_gets_the_whole_picture(self, tmp_path):
+        g = chain(tmp_path, 5)
+        assert len(g.nodes) <= plotgraph.FOCUS_THRESHOLD
+        html = tmp_path / "g.html"
+        plotgraph.write_html(g, html)
+        text = html.read_text()
+        assert "var fig = {" in text
+        assert "routine name..." not in text
+
+    def test_a_large_graph_gets_the_focus_browser(self, tmp_path):
+        g = chain(tmp_path, plotgraph.FOCUS_THRESHOLD + 20)
+        html = tmp_path / "g.html"
+        plotgraph.write_html(g, html)
+        text = html.read_text()
+        assert "routine name..." in text
+        assert "neighbourhood" in text
+
+    def test_the_threshold_is_the_boundary(self, tmp_path):
+        """One node over the threshold must switch modes."""
+        g = chain(tmp_path, plotgraph.FOCUS_THRESHOLD + 1)
+        assert len(g.nodes) > plotgraph.FOCUS_THRESHOLD
+        html = tmp_path / "g.html"
+        plotgraph.write_html(g, html)
+        assert "routine name..." in html.read_text()
+
+    def test_the_page_stays_small(self, tmp_path):
+        """A focus page must not ship 20k pre-built figures."""
+        g = chain(tmp_path, 1200)
+        html = tmp_path / "g.html"
+        plotgraph.write_html(g, html)
+        # 1200 nodes and ~3600 edges is a few hundred KB, not megabytes.
+        assert html.stat().st_size < 2_000_000
+
+
+class TestNeighbourhood:
+    def test_depth_is_bounded(self, tmp_path):
+        g = chain(tmp_path, 200)
+        start = next(k for k, n in g.nodes.items() if n.name == "S100")
+        keys = plotgraph._neighbourhood(g, start, depth=1)
+        # One hop: the callers and callees of S100 only.
+        names = {g.nodes[k].name for k in keys}
+        assert "S100" in names
+        assert "S99" in names
+        assert "S101" in names
+        assert "S105" not in names
+
+    def test_two_hops_reach_further(self, tmp_path):
+        g = chain(tmp_path, 200)
+        start = next(k for k, n in g.nodes.items() if n.name == "S100")
+        one = plotgraph._neighbourhood(g, start, depth=1)
+        two = plotgraph._neighbourhood(g, start, depth=2)
+        assert len(two) > len(one)
+
+    def test_fanout_is_capped(self, tmp_path):
+        """A hub called by 500 routines must not pull in all 500."""
+        for i in range(500):
+            write(tmp_path, f"c{i}.f",
+                  f"      SUBROUTINE C{i}\n      CALL HUB(1)\n      END\n")
+        write(tmp_path, "hub.f", "      SUBROUTINE HUB\n      END\n")
+        g = callgraph.build([tmp_path], follow_makefile=False)
+        hub = next(k for k, n in g.nodes.items() if n.name == "HUB")
+        keys = plotgraph._neighbourhood(g, hub, depth=1, fanout=10)
+        assert len(keys) <= 11  # the hub plus at most 10 callers
+
+    def test_an_unknown_key_gives_just_itself(self, tmp_path):
+        g = chain(tmp_path, 5)
+        assert plotgraph._neighbourhood(g, "nope") == {"nope"}
+
+    def test_a_cycle_terminates(self, tmp_path):
+        write(tmp_path, "a.f", "      SUBROUTINE A\n      CALL B(1)\n      END\n")
+        write(tmp_path, "b.f", "      SUBROUTINE B\n      CALL A(1)\n      END\n")
+        g = callgraph.build([tmp_path], follow_makefile=False)
+        a = next(k for k, n in g.nodes.items() if n.name == "A")
+        keys = plotgraph._neighbourhood(g, a, depth=5)
+        assert len(keys) == 2
+
+
+class TestSubgraph:
+    def test_only_the_requested_nodes_are_kept(self, tmp_path):
+        g = chain(tmp_path, 50)
+        keys = set(list(g.nodes)[:5])
+        sub = plotgraph._subgraph(g, keys)
+        assert set(sub.nodes) == keys
+
+    def test_edges_to_outside_nodes_are_dropped(self, tmp_path):
+        g = chain(tmp_path, 50)
+        keys = set(list(g.nodes)[:5])
+        sub = plotgraph._subgraph(g, keys)
+        for edge in sub.edges:
+            assert edge.src in keys
+            if edge.resolved:
+                assert all(t in keys for t in edge.targets)
+
+    def test_unresolved_edges_are_kept(self, tmp_path):
+        write(tmp_path, "a.f", "      SUBROUTINE A\n      CALL DGTSV(1)\n"
+                               "      END\n")
+        g = callgraph.build([tmp_path], follow_makefile=False)
+        sub = plotgraph._subgraph(g, set(g.nodes))
+        assert any(not e.resolved for e in sub.edges)
+
+
+class TestPayload:
+    def test_every_node_is_in_the_payload(self, tmp_path):
+        g = chain(tmp_path, 30)
+        payload = plotgraph._focus_payload(g)
+        assert len(payload["nodes"]) == len(g.nodes)
+
+    def test_every_edge_is_in_the_payload(self, tmp_path):
+        g = chain(tmp_path, 30)
+        payload = plotgraph._focus_payload(g)
+        assert len(payload["edges"]) == len(g.edges)
+
+    def test_the_payload_is_json_serialisable(self, tmp_path):
+        g = chain(tmp_path, 30)
+        json.dumps(plotgraph._focus_payload(g))  # must not raise
+
+    def test_the_payload_is_embedded_in_the_page(self, tmp_path):
+        g = chain(tmp_path, plotgraph.FOCUS_THRESHOLD + 20)
+        html = tmp_path / "g.html"
+        plotgraph.write_html(g, html)
+        text = html.read_text()
+        m = re.search(r"var DATA = (\{.*?\});\n", text, re.S)
+        assert m is not None
+        doc = json.loads(m.group(1))
+        assert len(doc["nodes"]) == len(g.nodes)
+
+
+class TestLayoutScales:
+    def test_a_deep_chain_does_not_blow_the_stack(self, tmp_path):
+        """The recursive layering raised RecursionError on a real tree."""
+        g = chain(tmp_path, 1200)
+        pos = plotgraph.layout(g)  # must not raise
+        assert len(pos) == len(g.nodes)
+
+    def test_a_wide_graph_lays_out(self, tmp_path):
+        for i in range(300):
+            write(tmp_path, f"c{i}.f",
+                  f"      SUBROUTINE C{i}\n      CALL HUB(1)\n      END\n")
+        write(tmp_path, "hub.f", "      SUBROUTINE HUB\n      END\n")
+        g = callgraph.build([tmp_path], follow_makefile=False)
+        pos = plotgraph.layout(g)
+        assert len(pos) == len(g.nodes)
+
+    def test_layers_are_deterministic(self, tmp_path):
+        g = chain(tmp_path, 100)
+        assert plotgraph._layers(g) == plotgraph._layers(g)
+
+    def test_a_root_is_at_layer_zero(self, tmp_path):
+        g = chain(tmp_path, 20)
+        layers = plotgraph._layers(g)
+        roots = g.roots()
+        assert all(layers[r] == 0 for r in roots)

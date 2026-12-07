@@ -59,7 +59,8 @@ on the target machine is exactly what this tool must not do. It understands:
 | includes | `include`, `-include`, `sinclude`, with globs, recursively |
 | rules | `prog: a.o b.o libmath.a -lfoo` |
 | recipes | `-lfoo`, `-Ldir`, `libbar.a` in the link line |
-| sub-makes | `$(MAKE) -C libmath`, `--directory=`, `-f` |
+| sub-makes | `$(MAKE) -C libmath`, `--directory=`, `-f`, to any depth |
+| include dirs | `-Iinclude`, in a recipe or a variable |
 
 `$(shell ...)` and `!=` are **never executed**. They are recorded as
 unresolved, and the report says the source list is incomplete. A Makefile that
@@ -86,11 +87,86 @@ the report says which repo it came from. A library built by a sub-make
 (`$(MAKE) -C libmath`) or as a prerequisite (`prog: libmath/libmath.a`) has its
 own Makefile read for the same reason.
 
+### Nested Makefiles
+
+A project laid out as `main/`, `liba/`, `libb/` with a top-level Makefile that
+only recurses is the common case, and it is handled:
+
+```make
+# Makefile
+all:
+	$(MAKE) -C main
+```
+
+```make
+# main/Makefile
+prog: $(SRC)
+	$(FC) -o prog $(SRC) -L../liba -la -L../libb -lb
+```
+
+Each sub-make is scanned as **its own repo**, not merged into the parent. That
+is deliberate: a sub-make's relative paths mean something different from the
+parent's, so `-L../liba` in `main/Makefile` resolves against `main/`, not
+against the top of the tree. Merging them was the bug that produced "20000
+routines, 12000 unresolved calls" on a real tree — the graph held the top-level
+routine and nothing else.
+
+Recursion is followed to any depth, a cycle terminates, and a sub-make reached
+through an `include` is followed too.
+
 A tree the Makefile does not mention can be added by hand:
 
 ```sh
 f77port graph ./src --also /opt/lapack-src -o callgraph.yaml
 ```
+
+### Shared includes
+
+A Fortran 77 project keeps its global declarations in `.inc` files and its
+shared prototypes in `.h` files, and both are included from many places. The
+scanner reads through them, because a `CALL` written inside an include is a
+call the program makes:
+
+```fortran
+C     calls.inc
+      CALL A_INIT(NMAX)
+      CALL B_INIT(NMAX)
+```
+
+```fortran
+      PROGRAM M
+      INCLUDE 'globals.inc'
+      INCLUDE 'calls.inc'
+      END
+```
+
+Without this, `M` looked like a leaf and every call into the libraries was
+unresolved — the exact symptom this feature exists to fix.
+
+Resolution order is what the compilers do:
+
+1. the directory of the file doing the including;
+2. every `-I` directory the Makefile names, in order;
+3. the project root.
+
+`-I` is read from the Makefile, including from a variable (`CFLAGS = -Iinclude`)
+and from a sub-make. A relative `-I` resolves against the Makefile that wrote
+it, for the same reason `-L` does.
+
+An include file is **never scanned as its own translation unit**. A `.inc` or
+`.h` is not compiled alone, and scanning it standalone would invent a routine
+for every declaration block and credit it with calls it does not make. Its
+contents are read through the file that includes it, which is where the calls
+belong.
+
+For C, quoted `#include "local.h"` is followed so an `inline` function in a
+shared header is visible. Angle-bracket includes are not: reading
+`/usr/include` would add thousands of routines that are not part of the
+program. A function-like macro that expands to a call is recorded as both the
+macro and its target, so `CHECK(x)` shows the dependency rather than stopping
+at a name that resolves to nothing.
+
+A missing include is reported once, not once per including file.
 
 ### Name resolution
 
@@ -175,6 +251,25 @@ draws the same picture.
 
 Colour carries language, size carries fan-in, and a dashed edge means the
 callee was never found.
+
+#### Large graphs: the focus browser
+
+plotly draws every point on every frame, so a graph of tens of thousands of
+routines is minutes of layout and a page that cannot be panned. Above
+**400 nodes** the page becomes a browser instead of a single picture:
+
+- a search box and a list of routines, busiest first;
+- clicking a routine draws **only its neighbourhood** — two hops out, capped at
+  40 neighbours per hop;
+- the page ships the node list and adjacency, not 20k pre-built figures, so it
+  stays a few hundred KB.
+
+The cap matters: a hub called by 500 routines would otherwise redraw the same
+problem one level down. Two hops is enough to see a routine, its callers and
+its callees without pulling in the whole tree.
+
+Below the threshold the whole graph is drawn at once, which is what you want
+for a single library.
 
 **Mermaid** (`--mermaid`) — a flowchart for pasting into a document or a chat.
 Mermaid is the format an AI reads most reliably.
@@ -289,8 +384,10 @@ f77port trace ./src cases/run17.dat --also /opt/lapack-src
 These are stated rather than hidden, because a confident wrong answer is worse
 than a stated gap.
 
-- **No preprocessing.** A call hidden behind a macro is invisible. `#ifdef` is
-  not evaluated.
+- **No preprocessing.** `#ifdef` is not evaluated, so a call inside a
+  conditional block is recorded whether or not the condition holds. A
+  function-like macro that expands to a call is recorded as both the macro and
+  its target, but a macro that expands to a *declaration* is not interpreted.
 - **No symbol table.** `x = a(i)` where `a` is an array is indistinguishable
   from a function call without one. The scanner only records a call when the
   name is declared `EXTERNAL` or appears as `CALL`, which keeps the graph
@@ -300,6 +397,8 @@ than a stated gap.
 - **No archive inspection.** A `.a` file is followed to the Makefile that
   builds it, not read. A library with no source in the tree is a name and
   nothing more.
+- **No `make -n`.** The Makefile is read, never run, so a source list computed
+  by a shell command is reported as unresolved rather than resolved.
 - **Heuristic ranking.** The trace ranks; it does not prove. The reason for
   each rank is printed so the reader can judge it.
 
