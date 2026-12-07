@@ -30,48 +30,35 @@ def touch(tmp_path: pathlib.Path, name: str) -> pathlib.Path:
 
 
 class TestMoreFunctions:
-    def test_dir(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(dir src/a.f b.f)\n")
-        assert mkparse.read_makefile(mf).value("P") == "src/ ./"
+    """The make functions a project uses less often, and their edge cases."""
 
-    def test_suffix(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(suffix a.f b.c)\n")
-        assert mkparse.read_makefile(mf).value("P") == ".f .c"
+    CASES = [
+        ("dir", "P = $(dir src/a.f b.f)", "src/ ./"),
+        ("suffix", "P = $(suffix a.f b.c)", ".f .c"),
+        ("call", "fn = $(1)/$(2)\nP = $(call fn,a,b)", "a/b"),
+        ("value", "A = x\nP = $(value A)", "x"),
+        ("origin", "P = $(origin A)", "file"),
+        ("word out of range", "P = $(word 9,a b)", ""),
+        ("word with a bad index", "P = $(word x,a b)", ""),
+        ("firstword of nothing", "P = $(firstword )", ""),
+        ("lastword of nothing", "P = $(lastword )", ""),
+        ("patsubst without a percent", "P = $(patsubst a,b,a c)", "b c"),
+        ("patsubst replacement without a percent",
+         "P = $(patsubst %.f,fixed,a.f)", "fixed"),
+        ("filter without a percent", "P = $(filter a,a b)", "a"),
+    ]
 
-    def test_call(self, tmp_path):
-        mf = write(tmp_path, "Makefile",
-                   "fn = $(1)/$(2)\nP = $(call fn,a,b)\n")
-        assert mkparse.read_makefile(mf).value("P") == "a/b"
-
-    def test_value(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "A = x\nP = $(value A)\n")
-        assert mkparse.read_makefile(mf).value("P") == "x"
-
-    def test_origin(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(origin A)\n")
-        assert mkparse.read_makefile(mf).value("P") == "file"
+    @pytest.mark.parametrize("label,body,expected", CASES,
+                             ids=[c[0] for c in CASES])
+    def test_a_function_expands(self, tmp_path, label, body, expected):
+        mf = write(tmp_path, "Makefile", body + "\n")
+        assert mkparse.read_makefile(mf).value("P") == expected
 
     def test_unknown_function_is_recorded(self, tmp_path):
         mf = write(tmp_path, "Makefile", "P = $(nosuchfunc a,b)\n")
         plan = mkparse.read_makefile(mf)
         assert plan.unresolved
         assert "nosuchfunc" in plan.unresolved[0]
-
-    def test_word_out_of_range(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(word 9,a b)\n")
-        assert mkparse.read_makefile(mf).value("P") == ""
-
-    def test_word_with_bad_index(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(word x,a b)\n")
-        assert mkparse.read_makefile(mf).value("P") == ""
-
-    def test_firstword_of_nothing(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(firstword )\n")
-        assert mkparse.read_makefile(mf).value("P") == ""
-
-    def test_lastword_of_nothing(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(lastword )\n")
-        assert mkparse.read_makefile(mf).value("P") == ""
 
     def test_unbalanced_function_is_left_alone(self, tmp_path):
         mf = write(tmp_path, "Makefile", "P = $(wildcard a\n")
@@ -88,20 +75,6 @@ class TestMoreFunctions:
         mf = write(tmp_path, "Makefile", "P = $(foreach z,a b,$(z))\n")
         plan = mkparse.read_makefile(mf)
         assert "z" not in plan.variables
-
-
-class TestPatsubstEdges:
-    def test_no_percent_is_an_exact_match(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(patsubst a,b,a c)\n")
-        assert mkparse.read_makefile(mf).value("P") == "b c"
-
-    def test_replacement_without_percent(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(patsubst %.f,fixed,a.f)\n")
-        assert mkparse.read_makefile(mf).value("P") == "fixed"
-
-    def test_glob_match_without_percent(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(filter a,a b)\n")
-        assert mkparse.read_makefile(mf).value("P") == "a"
 
 
 class TestMalformedInput:

@@ -21,20 +21,20 @@ def write(tmp_path: pathlib.Path, name: str, text: str) -> pathlib.Path:
 
 
 class TestKinds:
-    def test_logical_kind(self):
-        assert numeric._kind_of("logical") == "logical"
+    """A declaration word maps to the kind the probe must declare."""
 
-    def test_unknown_kind_falls_back_to_real(self):
-        assert numeric._kind_of("complex") == "real"
+    CASES = [
+        ("logical", "logical"),
+        ("complex", "real"),          # unknown kinds fall back to REAL
+        ("double precision", "real8"),
+        ("real*8", "real8"),
+        ("integer", "int"),
+        ("real", "real"),
+    ]
 
-    def test_double_precision(self):
-        assert numeric._kind_of("double precision") == "real8"
-
-    def test_real_star_8(self):
-        assert numeric._kind_of("real*8") == "real8"
-
-    def test_integer(self):
-        assert numeric._kind_of("integer") == "int"
+    @pytest.mark.parametrize("word,kind", CASES, ids=[c[0] for c in CASES])
+    def test_a_type_word_maps_to_a_kind(self, word, kind):
+        assert numeric._kind_of(word) == kind
 
 
 class TestDimensionList:
@@ -64,20 +64,25 @@ class TestDimensionList:
 
 
 class TestDeclarations:
-    def test_logical_declaration(self):
-        arg = numeric.Arg(name="L", kind="logical")
-        assert numeric._declaration(arg) == "      LOGICAL L"
+    """A generated variable gets the declaration its kind needs."""
 
-    def test_unknown_kind_declares_real(self):
-        arg = numeric.Arg(name="X", kind="weird")
-        assert numeric._declaration(arg) == "      REAL X"
+    CASES = [
+        ("logical", "L", False, "      LOGICAL L"),
+        ("weird", "X", False, "      REAL X"),   # unknown -> REAL
+        ("real", "A", True, ""),                 # an array is declared elsewhere
+    ]
 
-    def test_array_declaration_is_empty(self):
-        arg = numeric.Arg(name="A", kind="real", is_array=True)
-        assert numeric._declaration(arg) == ""
+    @pytest.mark.parametrize("kind,name,is_array,expected", CASES,
+                             ids=[f"{c[0]}-{c[1]}" for c in CASES])
+    def test_a_declaration_matches_the_kind(self, kind, name, is_array,
+                                            expected):
+        arg = numeric.Arg(name=name, kind=kind, is_array=is_array)
+        assert numeric._declaration(arg) == expected
 
 
 class TestValueLines:
+    """A probe case assigns a value the routine can branch on."""
+
     def test_logical_value(self):
         arg = numeric.Arg(name="L", kind="logical")
         assert numeric._value_lines(arg, 0) == ["      L = .TRUE."]
@@ -89,13 +94,10 @@ class TestValueLines:
         assert "K = 0" in values[1]
         assert "K = 1" in values[2]
 
-    def test_real_value_uses_e0(self):
-        arg = numeric.Arg(name="X", kind="real")
-        assert "E0" in numeric._value_lines(arg, 0)[0]
-
-    def test_real8_value_uses_d0(self):
-        arg = numeric.Arg(name="X", kind="real8")
-        assert "D0" in numeric._value_lines(arg, 0)[0]
+    @pytest.mark.parametrize("kind,suffix", [("real", "E0"), ("real8", "D0")])
+    def test_a_real_value_uses_the_right_exponent(self, kind, suffix):
+        arg = numeric.Arg(name="X", kind=kind)
+        assert suffix in numeric._value_lines(arg, 0)[0]
 
 
 class TestCompileAndRun:

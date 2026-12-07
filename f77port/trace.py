@@ -416,11 +416,8 @@ def trace(graph: callgraph.CallGraph, input_path: pathlib.Path,
             if caller_key in graph.nodes:
                 cand(caller_key).add(
                     "caller", f"calls {c.node.name}", w.caller)
-        for edge in graph.edges:
-            if edge.src != c.key:
-                continue
-            for t in edge.targets:
-                cand(t).add("callee", f"called by {c.node.name}", w.callee)
+        for t in graph.outgoing().get(c.key, ()):
+            cand(t).add("callee", f"called by {c.node.name}", w.callee)
 
     # 7. Data path: the wrong number enters where the input is read and travels
     #    along the calls. When the input file is bare numbers -- no names to
@@ -463,11 +460,9 @@ def _distances_from(graph: callgraph.CallGraph,
         if key in dist or key not in graph.nodes:
             continue
         dist[key] = d
-        for edge in graph.edges:
-            if edge.src == key:
-                for t in edge.targets:
-                    if t not in dist:
-                        queue.append((t, d + 1))
+        for t in graph.outgoing().get(key, ()):
+            if t not in dist:
+                queue.append((t, d + 1))
     return dist
 
 

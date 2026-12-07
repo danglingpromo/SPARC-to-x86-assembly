@@ -272,16 +272,14 @@ def _neighbourhood(graph: callgraph.CallGraph, key: str,
     """
     seen = {key}
     frontier = [key]
+    out = graph.outgoing()
     for _ in range(depth):
         nxt: list[str] = []
         for k in frontier:
             node = graph.nodes.get(k)
             if node is None:
                 continue
-            neighbours = list(node.callers)
-            for edge in graph.edges:
-                if edge.src == k:
-                    neighbours.extend(edge.targets)
+            neighbours = list(node.callers) + out.get(k, [])
             for n in neighbours[:fanout]:
                 if n in graph.nodes and n not in seen:
                     seen.add(n)
