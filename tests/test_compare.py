@@ -429,3 +429,191 @@ class TestChangeMetric:
         x86 = (fixtures_dir / "sample.x86.s").read_text()
         rep = compare.build_report(sparc, x86)
         assert "chg=" in rep.receipt("t")
+
+
+class TestBranchTarget:
+    """Every branch-target spelling the two disassemblers produce."""
+
+    def _target(self, text, dialect=SPARC):
+        lines = asmparse.parse(text, dialect)
+        return compare._branch_target(lines[0], dialect)
+
+    def test_a_non_instruction_has_no_target(self):
+        lines = asmparse.parse("foo:\n", SPARC)
+        assert compare._branch_target(lines[0], SPARC) is None
+
+    def test_an_objdump_address_target(self):
+        assert self._target("\tba 3c <f_+0x3c>\n") == ".L3c"
+
+    def test_a_solaris_hex_target(self):
+        # The address is kept verbatim, zero-padded, so it matches the
+        # synthetic label the objdump rule emits.
+        assert self._target("\tba 0x0000001c\n") == ".L0000001c"
+
+    def test_a_bare_numeric_target(self):
+        assert self._target("\tba 1c\n") == ".L1c"
+
+    def test_a_named_target(self):
+        assert self._target("\tba .L2\n") == ".L2"
+
+    def test_a_register_only_branch_has_no_target(self):
+        assert self._target("\tjmpl %i7 + 8, %g0\n") is None
+
+    def test_an_x86_named_target(self):
+        assert self._target("\tjne .L2\n", X86) == ".L2"
+
+    def test_an_x86_branch_with_no_operands(self):
+        assert self._target("\tret\n", X86) is None
+
+    def test_an_x86_numeric_target_is_not_a_label(self):
+        assert self._target("\tjne 4\n", X86) is None
+
+
+class TestDelaySlotEnd:
+    def test_a_label_after_the_branch_means_no_delay_slot(self):
+        lines = asmparse.parse("\tba .L2\n.L2:\n\tnop\n", SPARC)
+        assert compare._delay_slot_end(lines, 0, SPARC) == 0
+
+    def test_a_non_sparc_dialect_has_no_delay_slot(self):
+        lines = asmparse.parse("\tjne .L2\n\tnop\n", X86)
+        assert compare._delay_slot_end(lines, 0, X86) == 0
+
+    def test_the_next_instruction_is_the_delay_slot(self):
+        lines = asmparse.parse("\tba .L2\n\tnop\n", SPARC)
+        assert compare._delay_slot_end(lines, 0, SPARC) == 1
+
+
+class TestLoopBodyRejection:
+    """A candidate body is rejected for a stated reason, not silently."""
+
+    def test_a_branch_to_an_unknown_label_is_skipped(self):
+        lines = asmparse.parse("\tba .Lnowhere\n\tnop\n", SPARC)
+        assert compare.loop_bodies(lines, SPARC) == []
+
+    def test_a_forward_branch_is_not_a_loop(self):
+        lines = asmparse.parse(".L2:\n\tnop\n\tba .L2\n\tnop\n", SPARC)
+        # The branch is backward here, so it IS a loop; use a forward one.
+        lines = asmparse.parse("\tba .L2\n\tnop\n.L2:\n\tnop\n", SPARC)
+        assert compare.loop_bodies(lines, SPARC) == []
+
+    def test_a_body_with_no_fp_work_is_skipped(self):
+        lines = asmparse.parse(".L2:\n\tnop\n\tba .L2\n\tnop\n", SPARC)
+        assert compare.loop_bodies(lines, SPARC) == []
+
+    def test_a_strict_body_with_no_fp_work_is_none(self):
+        lines = asmparse.parse(".L2:\n\tnop\n\tba .L2\n\tnop\n", SPARC)
+        assert compare.loop_body_strict(lines, SPARC) is None
+
+    def test_a_strict_body_rejects_a_span_with_two_branches(self):
+        """The outer loop's span swallows the inner one, so it is not a
+        single body and must be refused rather than reported as one."""
+        text = (".L1:\n\tfaddd %f0, %f2, %f4\n"
+                ".L2:\n\tfaddd %f4, %f6, %f8\n\tba .L2\n\tnop\n"
+                "\tba .L1\n\tnop\n")
+        lines = asmparse.parse(text, SPARC)
+        body = compare.loop_body_strict(lines, SPARC)
+        # The inner loop is returned, not the outer span.
+        assert body is not None
+        assert body.start_idx == 2
+
+
+class TestReportProperties:
+    def test_ratio_within_tolerance_mirrors_ratios_ok(self):
+        rep = compare.build_report(
+            (FIXTURES / "compare_ok.sparc.s").read_text(),
+            (FIXTURES / "compare_ok.x86.s").read_text())
+        assert rep.ratio_within_tolerance == rep.ratios.ok
+
+    @pytest.mark.parametrize("side,expect", [
+        ("sparc", "sparc-asm"), ("x86", "x86-asm"), ("", "asm-both"),
+    ])
+    def test_expect_hint_names_the_missing_side(self, side, expect):
+        rep = compare.build_report("", "")
+        rep.empty_side = side
+        assert rep.expect_hint == expect
+
+
+class TestReportText:
+    def test_a_class_only_on_x86_is_named(self):
+        """A class present on one side and absent on the other is the
+        strongest signal that the two builds do different work."""
+        rep = compare.build_report(
+            (FIXTURES / "compare_ok.sparc.s").read_text(),
+            (FIXTURES / "compare_ok.x86.s").read_text())
+        # ok is derived from only_in_*, so set the field that drives it.
+        rep = compare.build_report(
+            (FIXTURES / "compare_ok.sparc.s").read_text(),
+            (FIXTURES / "compare_ok.x86.s").read_text())
+        rep.ratios.only_in_x86 = ["fcom"]
+        assert "only on x86 side" in rep.render()
+
+    def test_a_class_only_on_sparc_is_named(self):
+        rep = compare.build_report(
+            (FIXTURES / "compare_ok.sparc.s").read_text(),
+            (FIXTURES / "compare_ok.x86.s").read_text())
+        rep = compare.build_report(
+            (FIXTURES / "compare_ok.sparc.s").read_text(),
+            (FIXTURES / "compare_ok.x86.s").read_text())
+        rep.ratios.only_in_sparc = ["fcom"]
+        assert "only on SPARC side" in rep.render()
+
+
+class TestWrongFileDetection:
+    """A file that is not a listing must be named as such, not compared."""
+
+    def test_an_x86_build_log_is_detected(self):
+        rep = compare.build_report(
+            (FIXTURES / "compare_ok.sparc.s").read_text(),
+            "gfortran -O2 -c foo.f\ngfortran -O2 -c bar.f\n")
+        assert rep.build_log == "x86"
+
+    def test_an_x86_binary_is_detected(self):
+        rep = compare.build_report(
+            (FIXTURES / "compare_ok.sparc.s").read_text(),
+            "\x7fELF\x02\x01\x01\x00" + "\x00" * 200)
+        assert rep.binary == "x86"
+
+    def test_an_x86_fortran_source_is_detected(self):
+        rep = compare.build_report(
+            (FIXTURES / "compare_ok.sparc.s").read_text(),
+            "      SUBROUTINE FOO(N)\n      INTEGER N\n      RETURN\n"
+            "      END\n")
+        assert rep.wrong_lang == "x86"
+
+    def test_an_x86_file_holding_sparc_is_detected(self):
+        rep = compare.build_report(
+            (FIXTURES / "compare_ok.sparc.s").read_text(),
+            (FIXTURES / "compare_ok.sparc.s").read_text())
+        assert rep.swapped == "x86-is-sparc"
+
+
+class TestStrictBodyUnknownTarget:
+    def test_a_branch_to_an_unknown_label_is_skipped(self):
+        """The target is not in the label index, so there is no body to
+        measure. Skipping is right; guessing a span is not."""
+        lines = asmparse.parse(
+            ".L1:\n\tfaddd %f0, %f2, %f4\n\tba .Lnowhere\n\tnop\n", SPARC)
+        assert compare.loop_body_strict(lines, SPARC) is None
+
+
+class TestDelaySlotLabelGuard:
+    def test_a_branch_followed_by_a_label_has_no_delay_slot(self):
+        """A label right after the branch means the branch was not directly
+        followed by an instruction, so no slot is invented."""
+        lines = asmparse.parse("\tba .L2\n.L2:\n\tnop\n", SPARC)
+        assert compare._delay_slot_end(lines, 0, SPARC) == 0
+
+
+class TestDelaySlotAtEndOfFile:
+    def test_a_branch_as_the_last_line_has_no_delay_slot(self):
+        """The scan runs off the end of the listing, so there is no slot to
+        take. Returning the branch index is the only safe answer."""
+        lines = asmparse.parse("\tba .L2\n", SPARC)
+        assert compare._delay_slot_end(lines, 0, SPARC) == 0
+
+
+class TestDelaySlotPastADirective:
+    def test_a_directive_between_the_branch_and_the_end(self):
+        """The scan steps over a directive and then runs out of lines."""
+        lines = asmparse.parse("\tba .L2\n\t.file \"x.f\"\n", SPARC)
+        assert compare._delay_slot_end(lines, 0, SPARC) == 0
