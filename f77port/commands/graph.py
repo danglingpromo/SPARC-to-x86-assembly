@@ -61,6 +61,9 @@ outputs:
                     help="write a self-contained plotly page here")
     sp.add_argument("--mermaid", metavar="FILE",
                     help="write a Mermaid flowchart here")
+    sp.add_argument("--mermaid-max-nodes", type=int, default=200, metavar="N",
+                    help="cap the flowchart at N routines (default: 200); the "
+                         "cap is noted in the file, and --html has no cap")
     sp.add_argument("--plotly-js", metavar="FILE",
                     help="inline this local plotly.min.js instead of the CDN "
                          "(for a machine with no network)")
@@ -215,7 +218,8 @@ def run(args: argparse.Namespace) -> int:
 
     if args.mermaid:
         p = pathlib.Path(args.mermaid)
-        p.write_text(plotgraph.mermaid(graph))
+        p.write_text(plotgraph.mermaid(graph,
+                                       max_nodes=args.mermaid_max_nodes))
         print(f"wrote {p}")
 
     stats = graph.stats()
@@ -230,6 +234,14 @@ def run(args: argparse.Namespace) -> int:
           f"({stats['resolved_edges']} resolved)", file=stream)
     print(f"files    : {stats['files']} in {stats['repos']} repos",
           file=stream)
+    # Per-repo counts. A total that moved between two runs says nothing about
+    # which tree moved; this does, and it is the first thing to look at when
+    # the numbers change.
+    for entry in graph.repos:
+        n = sum(1 for r in graph.nodes.values() if r.repo == entry["name"])
+        if n:
+            print(f"  {entry['name']:<24} {n:>6} routines  "
+                  f"({entry['kind']})", file=stream)
     if graph.unresolved:
         print(f"unresolved calls: {len(set(graph.unresolved))} "
               f"(libraries, or trees not scanned)", file=stream)

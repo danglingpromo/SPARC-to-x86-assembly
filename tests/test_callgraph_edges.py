@@ -237,14 +237,25 @@ class TestPlotEdges:
         pos = plotgraph.layout(g)
         assert len(pos) == 2
 
-    def test_mermaid_edge_limit(self, tmp_path):
+    def test_mermaid_cap_is_reported(self, tmp_path):
         for i in range(30):
             write(tmp_path, f"f{i}.f",
                   f"      SUBROUTINE S{i}\n      CALL S{(i + 1) % 30}(1)\n"
                   f"      END\n")
         g = callgraph.build([tmp_path], follow_makefile=False)
         text = plotgraph.mermaid(g, max_nodes=2)
-        assert "edge limit" in text
+        # A truncated diagram that does not say so reads as the whole program.
+        assert "showing 2 of 30 routines" in text
+        assert "30 calls in the full graph" in text
+        assert text.count("-->") == 1
+
+    def test_mermaid_under_the_cap_has_no_notice(self, tmp_path):
+        write(tmp_path, "a.f", "      SUBROUTINE A\n      CALL B(1)\n      END\n")
+        write(tmp_path, "b.f", "      SUBROUTINE B\n      END\n")
+        g = callgraph.build([tmp_path], follow_makefile=False)
+        text = plotgraph.mermaid(g, max_nodes=200)
+        assert "showing" not in text
+        assert "A" in text and "B" in text
 
     def test_node_with_no_callers_is_sized_smallest(self, tmp_path):
         write(tmp_path, "a.f", "      SUBROUTINE A\n      END\n")

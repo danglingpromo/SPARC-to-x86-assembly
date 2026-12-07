@@ -91,6 +91,21 @@ class TestGraphCommand:
         assert code == 0
         assert mmd.read_text().startswith("flowchart TD")
 
+    def test_mermaid_max_nodes_flag(self, run_cli, project):
+        mmd = project / "g.mmd"
+        code, _, _ = run_cli(["graph", str(project), "-o",
+                              str(project / "cg.yaml"), "--mermaid", str(mmd),
+                              "--mermaid-max-nodes", "1"])
+        assert code == 0
+        assert "showing 1 of" in mmd.read_text()
+
+    def test_summary_breaks_routines_down_by_repo(self, run_cli, project):
+        code, out, _ = run_cli(["graph", str(project), "-o",
+                                str(project / "cg.yaml")])
+        assert code == 0
+        # A total that moved between runs says nothing about which tree moved.
+        assert "routines  (" in out
+
     def test_no_makefile_flag(self, run_cli, project):
         code, _, _ = run_cli(["graph", str(project), "--no-makefile",
                               "-o", str(project / "cg.yaml")])

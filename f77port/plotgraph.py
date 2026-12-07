@@ -635,12 +635,26 @@ def mermaid(graph: callgraph.CallGraph, *, max_nodes: int = 200) -> str:
     Mermaid is the format an AI reads most reliably, and it renders in most
     markdown viewers. Node ids are sanitised because Mermaid rejects the
     characters a file path contains.
+
+    *max_nodes* caps the drawing, not the graph. A flowchart of 3000 routines
+    is unreadable and slow to render, so the default keeps it to a sample. The
+    cap is reported in a comment at the top of the output: a silently
+    truncated diagram reads as "this is the whole program", which is a lie the
+    reader has no way to detect.
     """
     ids: dict[str, str] = {}
     for i, key in enumerate(graph.nodes):
         ids[key] = f"n{i}"
 
+    total_nodes = len(ids)
+    total_edges = len(graph.edges)
     lines = ["flowchart TD"]
+    if total_nodes > max_nodes:
+        lines.append(f"    %% showing {max_nodes} of {total_nodes} routines;"
+                     f" {total_edges} calls in the full graph")
+        lines.append(f"    %% raise the cap with --mermaid-max-nodes, or use"
+                     f" --html for the whole graph")
+        ids = dict(list(ids.items())[:max_nodes])
     for key, nid in ids.items():
         node = graph.nodes[key]
         label = node.name.replace('"', "'")
