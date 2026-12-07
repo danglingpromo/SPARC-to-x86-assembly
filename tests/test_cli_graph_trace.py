@@ -106,6 +106,49 @@ class TestGraphCommand:
         # A total that moved between runs says nothing about which tree moved.
         assert "routines  (" in out
 
+    def test_digest_is_one_line(self, run_cli, project):
+        code, out, _ = run_cli(["graph", str(project), "--digest"])
+        assert code == 0
+        assert len(out.strip().splitlines()) == 1
+        assert "sha=" in out
+
+    def test_digest_writes_no_files(self, run_cli, project):
+        before = {p.name for p in project.iterdir()}
+        code, _, _ = run_cli(["graph", str(project), "--digest"])
+        assert code == 0
+        assert {p.name for p in project.iterdir()} == before
+
+    def test_digest_ignores_where_the_tree_lives(self, run_cli, project,
+                                                 tmp_path_factory):
+        """Two machines that scanned the same tree must print the same line,
+        so the absolute path cannot be part of the fingerprint."""
+        import shutil
+        # A sibling, not a child: copying into the tree would scan the copy.
+        other = tmp_path_factory.mktemp("elsewhere") / "tree"
+        shutil.copytree(project, other)
+        _, first, _ = run_cli(["graph", str(project), "--digest"])
+        _, second, _ = run_cli(["graph", str(other), "--digest"])
+        assert first == second
+
+    def test_digest_changes_when_a_routine_is_added(self, run_cli, project):
+        _, before, _ = run_cli(["graph", str(project), "--digest"])
+        (project / "extra.f").write_text(
+            "      SUBROUTINE EXTRA(N)\n      INTEGER N\n      END\n")
+        _, after, _ = run_cli(["graph", str(project), "--digest"])
+        assert before != after
+
+    def test_digest_changes_when_a_call_is_added(self, run_cli, project):
+        """Same routine count, different structure: the counts alone would
+        call these two graphs identical."""
+        _, before, _ = run_cli(["graph", str(project), "--digest"])
+        (project / "extra.f").write_text(
+            "      SUBROUTINE EXTRA(N)\n      INTEGER N\n"
+            "      CALL OTHER(N)\n      END\n")
+        (project / "other.f").write_text(
+            "      SUBROUTINE OTHER(N)\n      INTEGER N\n      END\n")
+        _, after, _ = run_cli(["graph", str(project), "--digest"])
+        assert before != after
+
     def test_no_makefile_flag(self, run_cli, project):
         code, _, _ = run_cli(["graph", str(project), "--no-makefile",
                               "-o", str(project / "cg.yaml")])

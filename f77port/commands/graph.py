@@ -75,6 +75,11 @@ outputs:
     sp.add_argument("--config", metavar="FILE",
                     help="read settings from FILE instead of auto-finding "
                          ".f77port.json")
+    sp.add_argument("--digest", action="store_true",
+                    help="print a short fingerprint of the graph and exit; "
+                         "two machines that scanned the same tree print the "
+                         "same line, so a difference can be compared without "
+                         "moving the data")
     sp.set_defaults(func=run)
 
 
@@ -159,6 +164,49 @@ def _graph_settings(args: argparse.Namespace) -> dict:
         return config_mod.validate({})["graph"]
 
 
+def digest(graph: callgraph.CallGraph) -> dict:
+    """A fingerprint of the graph that does not depend on where it was built.
+
+    Two machines that scanned the same tree must print the same line, so the
+    absolute paths are dropped and only the file's name is kept. Everything is
+    sorted, because directory iteration order is not stable across filesystems.
+
+    The counts alone are not enough to tell "the same graph" from "a graph with
+    the same size", so there is a hash of the whole structure as well. When the
+    counts differ, the per-repo breakdown says which tree moved.
+    """
+    import hashlib
+
+    routines = sorted(
+        (n.name, n.file.name, n.lang, n.external,
+         tuple(sorted(n.calls)))
+        for n in graph.nodes.values())
+    blob = "\n".join(
+        f"{name}\t{file}\t{lang}\t{int(external)}\t{','.join(calls)}"
+        for name, file, lang, external, calls in routines)
+    stats = graph.stats()
+    return {
+        "routines": stats["routines"],
+        "defined": stats["defined"],
+        "external": stats["external"],
+        "calls": stats["edges"],
+        "resolved": stats["resolved_edges"],
+        "unresolved": len(set(graph.unresolved)),
+        "files": stats["files"],
+        "repos": stats["repos"],
+        "sha": hashlib.sha256(blob.encode()).hexdigest()[:16],
+    }
+
+
+def _print_digest(graph: callgraph.CallGraph) -> None:
+    """One line, so it can be read off a screen and typed back."""
+    d = digest(graph)
+    print(f"routines={d['routines']} defined={d['defined']} "
+          f"external={d['external']} calls={d['calls']} "
+          f"resolved={d['resolved']} unresolved={d['unresolved']} "
+          f"files={d['files']} repos={d['repos']} sha={d['sha']}")
+
+
 def run(args: argparse.Namespace) -> int:
     """Build the graph, then write whichever outputs were asked for."""
     roots = [pathlib.Path(r) for r in args.roots]
@@ -193,6 +241,12 @@ def run(args: argparse.Namespace) -> int:
               f"Makefile's source list is computed by a shell command",
               file=sys.stderr)
         return 2
+
+    # --digest is a diagnostic: it prints one line and writes nothing, so it
+    # can be run on a machine whose files cannot be copied off.
+    if args.digest:
+        _print_digest(graph)
+        return 0
 
     doc = document(graph, args.roots)
 
