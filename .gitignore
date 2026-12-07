@@ -5,6 +5,9 @@ __pycache__/
 build/
 dist/
 *.o
+.coverage
+.coverage.*
+htmlcov/
 *.new.x86.*
 *.x86.s
 !tests/fixtures/*.x86.s
@@ -28,3 +31,13 @@ tests/fixtures/trouble_sub.f
 /*.f77port.s
 /*.sparc.x86.s
 /*.new.x86.s
+
+# Call-graph outputs. Derived from the tree, so they are build artifacts: a
+# committed graph goes stale the moment a routine is added, and a stale graph
+# sends the reader to the wrong file.
+callgraph.yaml
+*.callgraph.yaml
+trace.yaml
+*.trace.yaml
+/*.graph.html
+/*.graph.mmd

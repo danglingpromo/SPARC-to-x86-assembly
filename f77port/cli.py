@@ -10,6 +10,8 @@ flags     translate Sun f77 flags to gfortran flags
 compare   compare a SPARC reference listing against an x86-64 listing
 normalize rewrite an x86-64 listing to reproduce SPARC rounding
 pair      compile foo.f, compare vs foo.sparc.s, normalize (the main entry point)
+graph     map Fortran/C call chains across a tree and the libs it links
+trace     rank the source files most likely to explain a wrong result
 
 Each subcommand lives in ``f77port.commands`` and registers its own parser.
 This module owns only the top-level parser, the registry walk and ``main``.
@@ -44,6 +46,10 @@ examples:
 
   # rewrite an existing x86 listing for SPARC rounding behaviour
   f77port normalize foo.x86.s -o foo.new.x86.s
+
+  # which files could explain a wrong result? map the tree, then trace it
+  f77port graph ./src -o callgraph.yaml --html graph.html
+  f77port trace ./src cases/run17.dat
 
 exit codes:
   0 success        1 tool/compile failure   2 file not found / bad strict result

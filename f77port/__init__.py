@@ -6,6 +6,13 @@ Modules:
     opclass   : map mnemonics to semantic operation classes
     compare   : op-class histograms, leak detection, loop bodies, ratio comparison
     normalize : rewrite x86-64 assembly to reproduce SPARC rounding behaviour
+    mkparse   : static Makefile reader (sources, libraries, includes, sub-makes)
+    srcscan   : Fortran and C routine/call scanner
+    callgraph : routines, calls and repos, with cross-language name resolution
+    plotgraph : plotly HTML and Mermaid rendering of a call graph
+    trace     : rank source files by how well they explain an input file
+    yamlout   : dependency-free YAML writer
+    yamlread  : reader for the subset yamlout writes
     cli       : command line interface
 """
 

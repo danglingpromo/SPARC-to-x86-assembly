@@ -63,7 +63,8 @@ def written(cwd):
 
 class TestHelp:
     COMMANDS = ("init", "presets", "explain", "doctor", "flags", "compare",
-                "normalize", "pair", "analyze", "decode", "build-lib")
+                "normalize", "pair", "analyze", "decode", "build-lib",
+                "graph", "trace")
 
     def test_top_level_help_lists_every_command(self, run_cli):
         code, out, _ = run_cli(["--help"])

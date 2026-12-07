@@ -1,0 +1,309 @@
+# Call graph and input tracing
+
+Two commands that answer a question the rest of the tool cannot: **when the
+program produces a wrong number, which source files could possibly be
+responsible?**
+
+`analyze` and `improve` prove the arithmetic of one routine. They cannot tell
+you which routine to look at, and they cannot see into a library the program
+links. This pair does both.
+
+```sh
+f77port graph ./src -o callgraph.yaml --html graph.html --mermaid graph.mmd
+f77port trace ./src cases/run17.dat
+```
+
+---
+
+## 1. Why this exists
+
+A ported program gives a wrong answer on one input file. The cause is somewhere
+in a chain of calls, and the chain may leave the program and enter a linked
+library. Reading every file is not an option on a machine that is not fast, and
+guessing costs a rebuild and a test run each time.
+
+So the tool does two things:
+
+1. **`graph`** reads the source tree, follows the Makefile to the libraries it
+   links, and records every routine and every call between them. The result is
+   a YAML document, a plotly page, and a Mermaid flowchart.
+2. **`trace`** takes one input file and ranks the routines whose source could
+   plausibly consume it, with a reason for each rank.
+
+The output is a ranked list, never a single answer. A single answer would be a
+guess dressed up as a conclusion, and a wrong guess is worse than no guess.
+
+---
+
+## 2. `f77port graph`
+
+```sh
+f77port graph DIR [DIR...] [-o callgraph.yaml] [--html FILE] [--mermaid FILE]
+```
+
+### What it reads
+
+Each `DIR` is scanned. If it holds a `GNUmakefile`, `makefile` or `Makefile`,
+that file decides which sources belong to the build — a file the Makefile does
+not mention is not part of the program and is excluded. Without a Makefile,
+every source file under the tree is scanned.
+
+The Makefile reader is static. It never runs a recipe, because running a recipe
+on the target machine is exactly what this tool must not do. It understands:
+
+| Construct | Example |
+|---|---|
+| assignments | `FC = gfortran`, `:=`, `?=`, `+=` |
+| references | `$(VAR)`, `${VAR}`, `$(VAR:.f=.o)`, `$(VAR:%.f=%.o)` |
+| functions | `wildcard`, `patsubst`, `subst`, `addprefix`, `addsuffix`, `notdir`, `dir`, `basename`, `suffix`, `filter`, `filter-out`, `strip`, `sort`, `firstword`, `lastword`, `word`, `words`, `foreach`, `if`, `call`, `value`, `origin` |
+| includes | `include`, `-include`, `sinclude`, with globs, recursively |
+| rules | `prog: a.o b.o libmath.a -lfoo` |
+| recipes | `-lfoo`, `-Ldir`, `libbar.a` in the link line |
+| sub-makes | `$(MAKE) -C libmath`, `--directory=`, `-f` |
+
+`$(shell ...)` and `!=` are **never executed**. They are recorded as
+unresolved, and the report says the source list is incomplete. A Makefile that
+computes its sources with `$(shell find ...)` is common, and running it would
+mean executing arbitrary commands from a file the tool was merely pointed at.
+
+### Following libraries
+
+This is the part that matters. A call to `DGTSV` is not in the tree; it is in
+LAPACK. The edge is kept and marked unresolved, because "your answer depends on
+LAPACK" is exactly the fact a reader needs.
+
+When the Makefile names a library directory that contains sources, those are
+scanned too:
+
+```make
+LIBS = -Llibmath -lmath -llapack -lm
+prog: $(OBJ) libmath/libmath.a
+	$(FC) -o prog $(OBJ) $(LIBS)
+```
+
+`libmath/` is scanned as a second repo, so a routine inside it is reachable and
+the report says which repo it came from. A library built by a sub-make
+(`$(MAKE) -C libmath`) or as a prerequisite (`prog: libmath/libmath.a`) has its
+own Makefile read for the same reason.
+
+A tree the Makefile does not mention can be added by hand:
+
+```sh
+f77port graph ./src --also /opt/lapack-src -o callgraph.yaml
+```
+
+### Name resolution
+
+Fortran is case-insensitive, so `CALL SPLINE` and `subroutine spline` are the
+same routine. C is case-sensitive, but a Fortran caller reaching a C function
+goes through the compiler's mangling: `g77` and `gfortran` append an underscore,
+so `CALL SPLINE` lands on `spline_`. Both spellings are tried, in this order:
+
+1. the name as written;
+2. lowercased;
+3. with a trailing underscore;
+4. without a trailing underscore.
+
+If two files define the same name, **every** definition is recorded rather than
+one being picked. An ambiguous name stays visible instead of silently resolving
+to the wrong file.
+
+### Outputs
+
+**YAML** (`-o`, default `callgraph.yaml`) — the document an AI reads:
+
+```yaml
+meta:
+  tool: f77port
+  kind: callgraph
+  roots:
+    - "/src"
+  stats:
+    routines: 4
+    defined: 4
+    external: 0
+    edges: 4
+    resolved_edges: 3
+    files: 4
+    repos: 2
+repos:
+  - name: proj
+    root: "/src"
+    kind: makefile
+    makefile: "/src/Makefile"
+    sources: 2
+    lib_names:
+      - math
+      - lapack
+  - name: libmath
+    root: "/src/libmath"
+    kind: libdir
+routines:
+  - name: SPLINE
+    language: fortran
+    file: "/src/spline.f"
+    line: 1
+    repo: proj
+    defined: true
+    calls:
+      - TRIDIAG
+    called_by:
+      - MAIN
+    signature: "SUBROUTINE SPLINE(X, N, TOL)"
+edges:
+  - from: MAIN
+    to: SPLINE
+    resolved: true
+    targets:
+      - SPLINE
+unresolved:
+  - DGTSV_WRAP -> DGTSV
+notes: []
+```
+
+The order is deliberate: what was scanned, then what was found, then the gaps.
+A reader wants to know the scope before the result, and wants the gaps last so
+they are not mistaken for the result.
+
+**plotly HTML** (`--html`) — a self-contained page. plotly.js comes from a CDN
+by default; `--plotly-js FILE` inlines a local copy for a machine with no
+network. The layout is computed in Python, not by plotly: a force-directed
+layout would put a routine somewhere different on every run, which makes two
+reports impossible to compare. Depth from the roots decides the row, and the
+order within a row is chosen to reduce crossings, so the same graph always
+draws the same picture.
+
+Colour carries language, size carries fan-in, and a dashed edge means the
+callee was never found.
+
+**Mermaid** (`--mermaid`) — a flowchart for pasting into a document or a chat.
+Mermaid is the format an AI reads most reliably.
+
+---
+
+## 3. `f77port trace`
+
+```sh
+f77port trace DIR INPUT [-n 10] [-o trace.yaml] [--json]
+f77port trace --graph callgraph.yaml INPUT
+```
+
+The input file is used as evidence. It is scanned for the tokens it contains —
+names and distinctive numbers — and each routine is scored by how much of that
+evidence it could plausibly consume.
+
+### The ranking
+
+| Evidence | Weight | Why |
+|---|---|---|
+| a name in the input matches a routine | strongest | the input is naming the thing it configures |
+| a number in the input appears in the source | strong | a tolerance of `1.0e-8` in both is not a coincidence |
+| a name in the input appears in the source | strong | catches a variable the input sets, e.g. `TENSION` |
+| caller or callee of a strong match | moderate | the wrong number may be produced before or after the call |
+| distance from the routine that reads input | moderate | the value enters there and travels along the calls |
+| the routine reads external input | weak | it is where the input enters the program |
+| the source is available | weak | a routine with no source cannot be fixed |
+
+The absolute weights do not matter; the ordering does, and it is asserted in
+the tests.
+
+Numbers are compared as **parsed values**, not as text: the input says `1.0e-8`
+and the source says `1.0E-8`, and those are the same constant. A bare integer
+below 100 is dropped — it is a loop bound or an array index, not a tolerance,
+and keeping it would match every loop in the program.
+
+The "distance from the input reader" term is what makes a bare-numbers input
+useful. With no names to match, every routine would score the same and the
+ranking would be alphabetical noise; the data path is the only evidence there
+is.
+
+### Output
+
+```
+input cases/run17.dat
+  names   : 3
+  numbers : 2
+
+ score  routine                  file                         why
+----------------------------------------------------------------------------
+  22.0  SPLINE                   spline.f:1                   input names SPLINE; input name TOL used here; source is available
+  21.5  MAIN                     main.f:1                     input constant appears here; input name TOL used here; reads external input
+  12.0  DGTSV_WRAP               dgtsv_wrap.f:1               input name N used here; source is available; called by MAIN
+  11.2  TRIDIAG                  tridiag.f:1                  input name TOL used here; source is available; called by SPLINE
+
+files to look at, best first:
+  /src/spline.f
+  /src/main.f
+  /src/libmath/dgtsv_wrap.f
+  /src/libmath/tridiag.f
+```
+
+`--json` and `-o FILE` give the same ranking in a machine-readable form, for
+feeding to an AI or diffing two runs.
+
+### Reusing a graph
+
+`--graph callgraph.yaml` reads a document written earlier instead of rescanning
+the tree. The answer is identical — the document records every routine, its
+file, its line, and its calls — and it is much faster on a large tree.
+
+---
+
+## 4. A worked example
+
+The situation: `prog` gives a wrong number on `cases/run17.dat`, and the
+spline code is suspected but not proven.
+
+```sh
+# 1. map the program and everything it links
+f77port graph ./src -o callgraph.yaml --html graph.html
+
+# 2. look at the picture
+xdg-open graph.html
+
+# 3. ask which files the input reaches
+f77port trace --graph callgraph.yaml cases/run17.dat
+```
+
+If the top candidate is in `libmath/`, the bug is in the library, not the
+program — which is the case that is invisible without following the Makefile.
+
+If the ranking is unhelpful, the input probably reaches a library the Makefile
+does not name. Add it and try again:
+
+```sh
+f77port trace ./src cases/run17.dat --also /opt/lapack-src
+```
+
+---
+
+## 5. Limits
+
+These are stated rather than hidden, because a confident wrong answer is worse
+than a stated gap.
+
+- **No preprocessing.** A call hidden behind a macro is invisible. `#ifdef` is
+  not evaluated.
+- **No symbol table.** `x = a(i)` where `a` is an array is indistinguishable
+  from a function call without one. The scanner only records a call when the
+  name is declared `EXTERNAL` or appears as `CALL`, which keeps the graph
+  honest at the cost of missing some expression-form calls.
+- **No `$(shell ...)`.** A Makefile that computes its source list with a shell
+  command is recorded as unresolved, not executed.
+- **No archive inspection.** A `.a` file is followed to the Makefile that
+  builds it, not read. A library with no source in the tree is a name and
+  nothing more.
+- **Heuristic ranking.** The trace ranks; it does not prove. The reason for
+  each rank is printed so the reader can judge it.
+
+---
+
+## 6. Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | success |
+| 2 | bad directory, missing input, empty graph, or nothing matched |
+
+`trace` exits 2 when nothing matched, so a script can tell "no candidates" from
+"candidates found".

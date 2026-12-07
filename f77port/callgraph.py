@@ -1,0 +1,376 @@
+"""Build a call graph across a Fortran/C tree and the libraries it links.
+
+The graph is the answer to "which source files could possibly affect this
+program's output?". That question is asked when a numeric result is wrong and
+the cause is somewhere in a chain of calls, possibly in a library the Makefile
+links rather than in the program itself.
+
+Three things make this harder than a name-to-name map:
+
+**Name mangling.** Fortran is case-insensitive, so ``CALL SPLINE`` and
+``subroutine spline`` are the same routine. C is case-sensitive, but a Fortran
+caller reaching a C function goes through the compiler's mangling: ``g77`` and
+``gfortran`` append an underscore, so ``CALL SPLINE`` lands on ``spline_``. Both
+spellings are tried, and the edge records which one matched.
+
+**Libraries.** A call to ``DGTSV`` is not in the tree; it is in LAPACK. The edge
+is kept and marked external, because "your answer depends on LAPACK" is exactly
+the fact a reader needs. When the Makefile names a library directory that
+contains sources, those are scanned too, so a locally built ``libmath.a``
+contributes its routines.
+
+**Ambiguity.** Two files can define the same name. Rather than pick one, the
+edge records every definition and the report says so. A wrong guess here sends
+the reader to the wrong file, which is the failure mode this whole feature
+exists to avoid.
+"""
+
+from __future__ import annotations
+
+import pathlib
+from collections import deque
+
+from . import mkparse, srcscan
+
+#: How many files a single scan will read before giving up. A tree with more
+#: than this is not a port candidate; it is a filesystem, and the tool should
+#: say so rather than spend minutes reading it.
+MAX_FILES = 20000
+
+#: Directories never worth descending into.
+SKIP_DIRS = frozenset({
+    ".git", ".svn", ".hg", "CVS", "node_modules", "__pycache__", ".venv",
+    "venv", ".tox", ".mypy_cache", ".pytest_cache", "build", "dist",
+    ".eggs", "autom4te.cache",
+})
+
+
+class GraphError(RuntimeError):
+    """The graph could not be built."""
+
+
+class Node:
+    """One routine in the graph."""
+
+    __slots__ = ("key", "name", "lang", "file", "line", "calls", "callers",
+                 "external", "signature", "repo")
+
+    def __init__(self, key: str, routine: srcscan.Routine, repo: str) -> None:
+        self.key = key
+        self.name = routine.name
+        self.lang = routine.lang
+        self.file = routine.file
+        self.line = routine.line
+        self.calls: list[str] = []
+        self.callers: list[str] = []
+        self.external = not routine.defined
+        self.signature = routine.signature
+        self.repo = repo
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"<Node {self.key} {self.file.name}:{self.line}>"
+
+
+class Edge:
+    """A call from one routine to a name, and what that name resolved to."""
+
+    __slots__ = ("src", "dst_name", "targets", "resolved")
+
+    def __init__(self, src: str, dst_name: str) -> None:
+        self.src = src
+        self.dst_name = dst_name
+        self.targets: list[str] = []
+        self.resolved = False
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"<Edge {self.src} -> {self.dst_name} {self.targets}>"
+
+
+class CallGraph:
+    """Routines, the edges between them, and the files they came from."""
+
+    def __init__(self) -> None:
+        self.nodes: dict[str, Node] = {}
+        self.edges: list[Edge] = []
+        self.files: list[pathlib.Path] = []
+        self.repos: list[dict] = []
+        self.notes: list[str] = []
+        self.unresolved: list[str] = []
+        #: name (lowercased) -> keys that define it
+        self._by_name: dict[str, list[str]] = {}
+
+    # -- construction ------------------------------------------------------
+
+    def add_routine(self, routine: srcscan.Routine, repo: str) -> Node:
+        key = _key_for(routine)
+        existing = self.nodes.get(key)
+        if existing is not None:
+            # Same routine seen twice (a header and its source, or a file
+            # reached through two include paths). Keep the first definition and
+            # merge the calls, so nothing is lost.
+            for c in routine.calls:
+                if c not in existing.calls:
+                    existing.calls.append(c)
+            return existing
+        node = Node(key, routine, repo)
+        node.calls = list(routine.calls)
+        self.nodes[key] = node
+        self._by_name.setdefault(routine.name.lower(), []).append(key)
+        return node
+
+    def resolve(self) -> None:
+        """Turn every recorded call name into edges to real nodes."""
+        for node in self.nodes.values():
+            for name in node.calls:
+                edge = Edge(node.key, name)
+                edge.targets = self._lookup(name)
+                edge.resolved = bool(edge.targets)
+                self.edges.append(edge)
+                if not edge.resolved:
+                    self.unresolved.append(f"{node.name} -> {name}")
+                for t in edge.targets:
+                    tgt = self.nodes[t]
+                    if node.key not in tgt.callers:
+                        tgt.callers.append(node.key)
+
+    def _lookup(self, name: str) -> list[str]:
+        """Find the definitions a call name could mean.
+
+        Tried in order, first hit wins:
+
+        1. the name as written (C is case-sensitive);
+        2. lowercased (Fortran is case-insensitive);
+        3. with a trailing underscore (Fortran calling C, g77/gfortran style);
+        4. without a trailing underscore (C calling Fortran, same convention).
+
+        Returning every match rather than the first keeps an ambiguous name
+        visible instead of silently picking one.
+        """
+        candidates = [name, name.lower()]
+        if name.endswith("_"):
+            candidates.append(name[:-1])
+            candidates.append(name[:-1].lower())
+        else:
+            candidates.append(name + "_")
+            candidates.append(name.lower() + "_")
+
+        for cand in candidates:
+            hits = self._by_name.get(cand.lower())
+            if hits:
+                return list(hits)
+        return []
+
+    # -- queries -----------------------------------------------------------
+
+    def roots(self) -> list[str]:
+        """Routines nothing calls: a main program, or an entry point."""
+        return [k for k, n in self.nodes.items() if not n.callers]
+
+    def reachable_from(self, keys: list[str]) -> set[str]:
+        """Every node reachable from *keys*, following calls forward."""
+        seen: set[str] = set()
+        queue = deque(keys)
+        while queue:
+            k = queue.popleft()
+            if k in seen or k not in self.nodes:
+                continue
+            seen.add(k)
+            for edge in self.edges:
+                if edge.src == k:
+                    queue.extend(edge.targets)
+        return seen
+
+    def callers_of(self, key: str) -> set[str]:
+        """Every node that can reach *key*, following calls backward."""
+        seen: set[str] = set()
+        queue = deque([key])
+        while queue:
+            k = queue.popleft()
+            if k in seen or k not in self.nodes:
+                continue
+            seen.add(k)
+            queue.extend(self.nodes[k].callers)
+        return seen
+
+    def depth_of(self, key: str) -> int:
+        """Shortest distance from any root to *key*, or -1 if unreachable.
+
+        A graph that is entirely a cycle has no root, so every node would be
+        unreachable and the answer would be -1 for all of them. That is
+        technically true and practically useless, so a cycle is broken at its
+        lowest-numbered node and that node is treated as a root.
+        """
+        roots = self.roots()
+        if not roots and self.nodes:
+            roots = [next(iter(self.nodes))]
+        if key in roots:
+            return 0
+        seen = {key}
+        queue = deque((r, 0) for r in roots)
+        while queue:
+            k, d = queue.popleft()
+            if k == key:
+                return d
+            if k in seen:
+                continue
+            seen.add(k)
+            for edge in self.edges:
+                if edge.src == k:
+                    for t in edge.targets:
+                        if t not in seen:
+                            queue.append((t, d + 1))
+        return -1
+
+    def stats(self) -> dict:
+        defined = sum(1 for n in self.nodes.values() if not n.external)
+        return {
+            "routines": len(self.nodes),
+            "defined": defined,
+            "external": len(self.nodes) - defined,
+            "edges": len(self.edges),
+            "resolved_edges": sum(1 for e in self.edges if e.resolved),
+            "files": len(self.files),
+            "repos": len(self.repos),
+        }
+
+
+def _key_for(routine: srcscan.Routine) -> str:
+    """A stable identity: language, file, name.
+
+    The file is part of the key because two files may define the same name, and
+    collapsing them would hide the ambiguity the report is supposed to show.
+    """
+    return f"{routine.lang}:{routine.file}:{routine.name}"
+
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+
+
+def _walk_sources(root: pathlib.Path, limit: int) -> list[pathlib.Path]:
+    """Every scannable source file under *root*, skipping build directories."""
+    out: list[pathlib.Path] = []
+    stack = [root]
+    while stack and len(out) < limit:
+        d = stack.pop()
+        try:
+            entries = sorted(d.iterdir())
+        except OSError:
+            continue
+        for p in entries:
+            if p.is_dir():
+                if p.name in SKIP_DIRS or p.name.startswith("."):
+                    continue
+                stack.append(p)
+            elif p.is_file() and srcscan.language_of(p):
+                out.append(p)
+                if len(out) >= limit:
+                    break
+    return out
+
+
+def _repo_entry(name: str, root: pathlib.Path, kind: str,
+                plan: mkparse.BuildPlan | None) -> dict:
+    entry = {"name": name, "root": str(root), "kind": kind}
+    if plan is not None:
+        entry["makefile"] = str(plan.makefile)
+        entry["sources"] = len(plan.sources)
+        entry["libs"] = [str(p) for p in plan.libs]
+        entry["lib_names"] = list(plan.lib_names)
+        if plan.unresolved:
+            entry["unresolved"] = list(plan.unresolved)
+    return entry
+
+
+def build(roots: list[pathlib.Path], *, follow_makefile: bool = True,
+          extra_dirs: list[pathlib.Path] | None = None,
+          limit: int = MAX_FILES) -> CallGraph:
+    """Scan *roots* and everything their Makefiles link, returning the graph.
+
+    Each root is a directory. If it holds a Makefile and *follow_makefile* is
+    set, the Makefile decides which sources belong to the build, and any
+    library directory it names is scanned as a second repo. That is what makes
+    "the bug is in the linked library" reachable: without it, only the main
+    tree would be in the graph.
+    """
+    graph = CallGraph()
+    seen_files: set[pathlib.Path] = set()
+    scanned_dirs: set[pathlib.Path] = set()
+
+    def scan_dir(directory: pathlib.Path, repo: str,
+                 only: list[pathlib.Path] | None = None) -> None:
+        resolved = directory.resolve()
+        if resolved in scanned_dirs:
+            return
+        scanned_dirs.add(resolved)
+        files = only if only is not None else _walk_sources(directory, limit)
+        for f in files:
+            rf = f.resolve()
+            if rf in seen_files:
+                continue
+            seen_files.add(rf)
+            try:
+                result = srcscan.scan_file(rf)
+            except OSError as exc:
+                graph.notes.append(f"cannot read {rf}: {exc}")
+                continue
+            graph.files.append(rf)
+            for note in result.notes:
+                graph.notes.append(note)
+            for routine in result.routines:
+                graph.add_routine(routine, repo)
+
+    for root in roots:
+        root = pathlib.Path(root)
+        if not root.is_dir():
+            raise GraphError(f"not a directory: {root}")
+
+        plan = None
+        if follow_makefile:
+            mf = mkparse.find_makefile(root)
+            if mf is not None:
+                try:
+                    plan = mkparse.read_makefile(mf)
+                except mkparse.MakeError as exc:
+                    graph.notes.append(f"{mf}: {exc}")
+
+        graph.repos.append(_repo_entry(root.name or str(root), root,
+                                       "makefile" if plan else "tree", plan))
+
+        if plan is not None and plan.sources:
+            # The Makefile's own source list is authoritative: it is what the
+            # build actually compiles, and a file it does not mention is not
+            # part of the program.
+            scan_dir(root, root.name or str(root), only=plan.sources)
+            for note in plan.notes:
+                graph.notes.append(f"{mf.name}: {note}")
+            for u in plan.unresolved:
+                graph.notes.append(f"{mf.name}: unresolved {u}")
+            # Library directories named by -L, and library sources found in
+            # the tree, are separate repos so the report can say where a
+            # routine came from.
+            for libdir in plan.lib_dirs:
+                p = pathlib.Path(libdir)
+                if not p.is_absolute():
+                    p = root / p
+                if p.is_dir():
+                    graph.repos.append(_repo_entry(p.name, p, "libdir", None))
+                    scan_dir(p, p.name)
+            for lib in plan.libs:
+                parent = lib.parent
+                if parent.resolve() != root.resolve() and parent.is_dir():
+                    graph.repos.append(
+                        _repo_entry(parent.name, parent, "lib", None))
+                    scan_dir(parent, parent.name)
+        else:
+            scan_dir(root, root.name or str(root))
+
+    for extra in extra_dirs or []:
+        extra = pathlib.Path(extra)
+        if extra.is_dir():
+            graph.repos.append(_repo_entry(extra.name, extra, "extra", None))
+            scan_dir(extra, extra.name)
+
+    graph.resolve()
+    return graph

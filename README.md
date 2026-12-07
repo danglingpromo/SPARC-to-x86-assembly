@@ -159,6 +159,41 @@ class causing it, classes present on one side only, op totals, unroll factor, an
 the same deviation inside the hottest loop. See
 [`docs/ASM_WORKFLOW.md`](docs/ASM_WORKFLOW.md#3-compare-sparcs-x86s).
 
+## Finding the file to fix
+
+`analyze` and `improve` prove the arithmetic of one routine. They cannot tell
+you *which* routine to look at, and they cannot see into a library the program
+links. Two commands do:
+
+```sh
+# map every routine and call across a tree and the libraries it links
+f77port graph ./src -o callgraph.yaml --html graph.html --mermaid graph.mmd
+
+# given an input file that produces a wrong result, rank the files to read
+f77port trace ./src cases/run17.dat
+```
+
+`graph` reads the Makefile statically — it never runs a recipe — and follows
+`include`, `$(MAKE) -C`, `-L` directories and library prerequisites, so a
+routine inside `libmath/` is reachable and the report says which repo it came
+from. The YAML document is written for an AI to read; the plotly page is for a
+person; the Mermaid flowchart pastes into a document.
+
+`trace` scores each routine by how much of the input's evidence it could
+consume — a name that matches, a constant that appears in the source, distance
+from the routine that reads input — and prints the reason for every rank. It
+returns a ranked list, never a single answer.
+
+```
+ score  routine                  file                         why
+  22.0  SPLINE                   spline.f:1                   input names SPLINE; input name TOL used here
+  21.5  MAIN                     main.f:1                     input constant appears here; reads external input
+  12.0  DGTSV_WRAP               dgtsv_wrap.f:1               input name N used here; called by MAIN
+```
+
+Full reference, including what the Makefile reader understands and what it
+deliberately does not: [`docs/CALLGRAPH.md`](docs/CALLGRAPH.md).
+
 ## What normalization does
 
 | Transformation | Reason |

@@ -103,11 +103,11 @@ COMMANDS: dict[str, object] = {}
 def _load() -> None:
     """Import every command module and collect its registration."""
     from . import (analyze, build_lib, compare, decode, dialect, doctor,
-                   explain, flags, improve, init, normalize, numeric, pair,
-                   presets, verify)
+                   explain, flags, graph, improve, init, normalize, numeric,
+                   pair, presets, trace, verify)
     for mod in (init, presets, explain, dialect, doctor, flags, compare,
                 normalize, analyze, decode, pair, build_lib, numeric,
-                improve, verify):
+                improve, verify, graph, trace):
         COMMANDS[mod.NAME] = mod
 
 
