@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pathlib
 import shutil
 
 import pytest
@@ -10,12 +9,12 @@ import pytest
 needs_gcc = pytest.mark.skipif(shutil.which("gcc") is None,
                                reason="needs a native gcc")
 
-SUN = "--sun=-g -O -KPIC -DSYSV"
+from conftest import SUN
 
 #: The sample routine, read from disk. A Fortran program in a Python string
 #: cannot be compiled or inspected on its own, and it drifts from the real
 #: thing the tool is pointed at.
-FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+from conftest import FIXTURES
 
 
 @pytest.fixture()

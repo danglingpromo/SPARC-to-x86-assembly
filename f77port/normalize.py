@@ -203,7 +203,10 @@ def _function_entries(lines: list[Line]) -> list[tuple[str, int]]:
     for i, ln in enumerate(lines):
         if ln.label and (ln.label in declared or not ln.label.startswith(".")):
             # a non-local label, or one the directives named
-            if entries and entries[-1][1] == i:
+            if entries and entries[-1][1] == i:  # pragma: no cover
+                # Unreachable: i increments every iteration, so the previous
+                # entry can never share this index. Kept as a guard against a
+                # future change that yields two labels for one line.
                 continue
             entries.append((ln.label, i))
     return entries

@@ -18,6 +18,11 @@ import pytest
 
 FIXTURES = pathlib.Path(__file__).parent / "tests" / "fixtures"
 
+#: The Sun f77 flag list the target machine uses. One definition, because a
+#: test that spells it differently is testing a different compiler.
+SUN_FLAGS = "-g -O -KPIC -DSYSV"
+SUN = f"--sun={SUN_FLAGS}"
+
 
 @pytest.fixture
 def fixtures_dir() -> pathlib.Path:

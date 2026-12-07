@@ -13,7 +13,7 @@ import shutil
 
 import pytest
 
-FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+from conftest import FIXTURES
 
 
 def copy(tmp_path: pathlib.Path, *names: str) -> pathlib.Path:

@@ -7,7 +7,6 @@ a style preference.
 
 from __future__ import annotations
 
-import pathlib
 import re
 from types import SimpleNamespace
 
@@ -16,7 +15,7 @@ import pytest
 from f77port import asmparse, compare
 from f77port.asmparse import Kind, SPARC, X86
 
-FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+from conftest import FIXTURES
 
 
 def _fixture(name: str) -> str:

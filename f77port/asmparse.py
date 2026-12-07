@@ -208,6 +208,10 @@ def _parse_line(raw: str, dialect: str, lineno: int) -> Line:
         if cand and ("@" not in cand):
             body = cand
 
+    # A label was already handled above, before the directive check. This
+    # second match is not dead: the '@' comment strip above can leave a body
+    # that starts with a label, and the label must be split off before the
+    # instruction is parsed or "foo@PLT" loses its suffix.
     m = _LABEL_RE.match(body)
     label = ""
     if m:
@@ -220,7 +224,6 @@ def _parse_line(raw: str, dialect: str, lineno: int) -> Line:
     if label:
         ln.label = label
     return ln
-
 
 #: objdump -d disassembly line:  "  1c:  9d e3 bf a0     save  %sp, -0x60, %sp"
 #: The address and the raw instruction bytes come before the mnemonic. Without

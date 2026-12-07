@@ -13,7 +13,7 @@ import shutil
 
 import pytest
 
-FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+from conftest import FIXTURES
 needs_gcc = pytest.mark.skipif(
     shutil.which("gcc") is None or shutil.which("gfortran") is None,
     reason="needs gcc and gfortran")

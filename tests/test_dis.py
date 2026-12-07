@@ -12,7 +12,6 @@ instruction classified as OTHER and a good Solaris listing reported as
 
 from __future__ import annotations
 
-import pathlib
 
 import pytest
 
@@ -21,7 +20,7 @@ from f77port.asmparse import Kind
 
 #: Sample listings, read from disk. A listing in a Python string cannot be run
 #: through the real assembler, and it drifts from the format the tool sees.
-FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+from conftest import FIXTURES
 DIS = (FIXTURES / "dis_trouble.sparc.s").read_text()
 LOOP = (FIXTURES / "dis_loop.sparc.s").read_text()
 
@@ -180,3 +179,105 @@ class TestDisEndToEnd:
         assert not rep.wrong_lang
         assert not rep.binary
         assert not rep.build_log
+
+
+class TestParseEdges:
+    """The parser's defensive branches: a line that is only a label, a
+    comment form that is not a comment, an unknown dialect."""
+
+    def test_an_unknown_dialect_is_refused(self):
+        with pytest.raises(ValueError, match="unknown dialect"):
+            asmparse.parse("\tnop\n", "mips")
+
+    def test_a_label_only_line_is_a_label(self):
+        lines = asmparse.parse("foo:\n", asmparse.SPARC)
+        assert lines[0].kind is Kind.LABEL
+        assert lines[0].label == "foo"
+
+    def test_a_label_with_an_instruction_keeps_both(self):
+        lines = asmparse.parse("foo: nop\n", asmparse.SPARC)
+        assert lines[0].label == "foo"
+        assert lines[0].mnemonic == "nop"
+
+    def test_an_x86_hash_comment_is_stripped(self):
+        lines = asmparse.parse("\tnop # a comment\n", asmparse.X86)
+        assert lines[0].mnemonic == "nop"
+        assert "#" not in lines[0].text
+
+    def test_an_at_comment_is_stripped(self):
+        lines = asmparse.parse("\tnop @ a comment\n", asmparse.SPARC)
+        assert lines[0].mnemonic == "nop"
+
+    def test_an_at_inside_a_symbol_is_not_a_comment(self):
+        """`foo@PLT` is a symbol, not a comment: the '@' is inside the token,
+        so the line must not be truncated."""
+        lines = asmparse.parse("\tcall foo@PLT\n", asmparse.X86)
+        assert lines[0].mnemonic == "call"
+        assert "foo" in lines[0].text
+
+    def test_a_line_with_no_mnemonic_has_empty_text(self):
+        from f77port.asmparse import Line
+        assert Line(raw="", kind=Kind.LABEL, label="x").text == ""
+
+    def test_a_mnemonic_with_no_operands_is_just_the_mnemonic(self):
+        from f77port.asmparse import Line
+        assert Line(raw="ret", kind=Kind.INSTR, mnemonic="ret").text == "ret"
+
+    def test_a_sparc_register_is_recognised(self):
+        assert asmparse.is_sparc_register("%f0")
+        assert asmparse.is_sparc_register("%g1")
+
+    def test_a_non_register_is_not(self):
+        assert not asmparse.is_sparc_register("foo")
+
+
+class TestParseLineDirect:
+    """`_parse_line` is the per-line entry point. `parse` short-circuits some
+    of its branches, so they are exercised here directly."""
+
+    def test_a_label_with_no_body_is_a_label(self):
+        ln = asmparse._parse_line("foo:", asmparse.SPARC, 1)
+        assert ln.kind is Kind.LABEL
+        assert ln.label == "foo"
+
+    def test_a_label_with_a_body_keeps_both(self):
+        ln = asmparse._parse_line("foo: nop", asmparse.SPARC, 1)
+        assert ln.kind is Kind.INSTR
+        assert ln.label == "foo"
+        assert ln.mnemonic == "nop"
+
+
+class TestLabelAfterCommentStrip:
+    """The '@' comment strip can leave a body that still starts with a label.
+
+    `foo: call bar@PLT` loses the `@PLT` if the label is not split off first,
+    because the strip runs before the label rule.
+    """
+
+    def test_a_label_before_an_at_symbol_keeps_the_suffix(self):
+        ln = asmparse._parse_line("foo: call bar@PLT", asmparse.X86, 1)
+        assert ln.label == "foo"
+        assert ln.mnemonic == "call"
+        assert "bar" in ln.text
+
+    def test_a_label_only_body_after_the_strip_is_a_label(self):
+        """`foo: @ comment` strips to `foo:`, which is a label with no body."""
+        ln = asmparse._parse_line("foo: @ comment", asmparse.SPARC, 1)
+        assert ln.label == "foo"
+
+
+class TestDirectiveWordAsLabel:
+    """A directive word used as a label falls through the first label rule.
+
+    `section:` is excluded there so `.section` is not read as a label, which
+    means the second rule has to pick it up.
+    """
+
+    def test_a_directive_word_label_is_split_off(self):
+        ln = asmparse._parse_line("section: nop", asmparse.SPARC, 1)
+        assert ln.label == "section"
+        assert ln.mnemonic == "nop"
+
+    def test_a_directive_word_label_with_no_body_is_a_label(self):
+        ln = asmparse._parse_line("text:", asmparse.SPARC, 1)
+        assert ln.label == "text"

@@ -13,11 +13,13 @@ import shutil
 
 import pytest
 
-FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+from conftest import FIXTURES
 needs_gcc = pytest.mark.skipif(
     shutil.which("gcc") is None or shutil.which("gfortran") is None,
     reason="needs gcc and gfortran")
 
+#: A shorter flag list than the target machine uses: these tests
+#: only need a compiler invocation, not the exact Sun flags.
 SUN = "--sun=-g -O"
 
 

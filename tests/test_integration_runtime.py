@@ -25,7 +25,7 @@ needs_gfortran = pytest.mark.skipif(GFORTRAN is None,
                                     reason="gfortran not available")
 
 #: Two epilogue styles at once: a real loop (has locals) and a leaf.
-FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+from conftest import FIXTURES
 
 
 def _fixture(name: str) -> str:

@@ -20,7 +20,6 @@ Fortran.
 
 from __future__ import annotations
 
-import pathlib
 import shutil
 import subprocess
 
@@ -36,7 +35,7 @@ pytestmark = pytest.mark.skipif(GCC is None or GFORTRAN is None,
 #: The sample sources. Read from disk, never embedded: a Fortran program in a
 #: Python string is a test input that cannot be compiled or inspected on its
 #: own, and it drifts from the real thing.
-FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+from conftest import FIXTURES
 
 #: Loop counts to check. 10000 is where drift compounds; 1 is the control that
 #: proves the harness itself is not the source of a difference.

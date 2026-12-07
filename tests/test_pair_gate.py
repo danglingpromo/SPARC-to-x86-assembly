@@ -17,7 +17,7 @@ import pytest
 
 from f77port import compare
 
-SUN = "--sun=-g -O -KPIC -DSYSV"
+from conftest import SUN
 F77 = (pathlib.Path(__file__).parent / "fixtures" / "bump.f").read_text()
 
 def needs_gcc():

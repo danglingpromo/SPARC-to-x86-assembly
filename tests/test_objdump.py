@@ -27,7 +27,6 @@ Three things went wrong before this was handled:
 
 from __future__ import annotations
 
-import pathlib
 
 import pytest
 
@@ -36,7 +35,7 @@ from f77port.opclass import OpClass
 
 #: Sample listings, read from disk. A listing in a Python string cannot be run
 #: through the real objdump, and it drifts from the format the tool sees.
-FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+from conftest import FIXTURES
 
 #: A short objdump body: real addresses, real byte groups, real mnemonics.
 DIGITS = (FIXTURES / "objdump_digits.sparc.s").read_text()

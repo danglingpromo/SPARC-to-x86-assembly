@@ -14,7 +14,7 @@ import pytest
 
 from f77port import cli
 
-SUN = "--sun=-g -O -KPIC -DSYSV"
+from conftest import SUN
 
 SAX_F = (pathlib.Path(__file__).parent / "fixtures" / "saxpy.f").read_text()
 

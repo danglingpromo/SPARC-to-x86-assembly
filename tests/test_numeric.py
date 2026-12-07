@@ -20,7 +20,7 @@ from .fortran import f77
 GFORTRAN = shutil.which("gfortran")
 needs_gfortran = pytest.mark.skipif(GFORTRAN is None, reason="needs gfortran")
 
-FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+from conftest import FIXTURES
 
 
 class TestSignatureInference:

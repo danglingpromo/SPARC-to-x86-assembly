@@ -18,7 +18,7 @@ from f77port import callgraph, mkparse
 #: continuation line, a comment, and a ``REAL*4`` declaration. It is the shape
 #: every F77 library has, and the shape that used to be misread. Its spacing is
 #: deliberately messy and must not be tidied.
-FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+from conftest import FIXTURES
 REAL_INC = FIXTURES / "trouble_sub.inc"
 #: A real SPARC routine, and a caller that keeps its globals in REAL_INC.
 REAL_SUB = FIXTURES / "trouble_sub.f"

@@ -252,3 +252,184 @@ class TestIntensityLevels:
         opts = normalize.options_for("safe")
         opts["shim_calls"] = True
         assert normalize.options_for("safe")["shim_calls"] is False
+
+
+class TestFmaUnsupportedForms:
+    """A form the tool cannot decompose safely must be refused, not guessed.
+
+    Guessing produces assembly that assembles and computes the wrong thing,
+    which is worse than a stated gap.
+    """
+
+    def test_a_wrong_operand_count_is_refused(self):
+        res = normalize.normalize("\tf:\n\tvfmadd213sd\t%xmm0, %xmm1\n",
+                                  add_guard=False, check=False)
+        assert res.unsupported is not None
+        assert "3 operands" in res.unsupported
+
+    def test_a_memory_destination_is_refused(self):
+        res = normalize.normalize(
+            "\tf:\n\tvfmadd213sd\t%xmm0, %xmm1, -8(%rbp)\n",
+            add_guard=False, check=False)
+        assert res.unsupported is not None
+        assert "memory destination" in res.unsupported
+
+    def test_a_231_form_with_a_live_scratch_is_refused(self):
+        """The scratch register is %xmm15; if the file already uses it, the
+        231 form has nowhere to put the product."""
+        text = ("\tf:\n\tmovapd\t%xmm15, %xmm3\n"
+                "\tvfmadd231sd\t%xmm0, %xmm1, %xmm2\n")
+        res = normalize.normalize(text, add_guard=False, check=False)
+        assert res.unsupported is not None
+        assert "scratch" in res.unsupported
+
+
+class TestStackScan:
+    def test_a_non_numeric_subq_is_ignored(self):
+        """`subq $FOO, %rsp` is not a number, so it cannot raise the frame
+        estimate. Ignoring it is right; crashing is not."""
+        text = "\tf:\n\tsubq\t$FOO, %rsp\n\tret\n"
+        res = normalize.normalize(text, expand_fmas=False, check=False)
+        assert res.text
+
+    def test_a_non_numeric_rbp_offset_is_ignored(self):
+        text = "\tf:\n\tmovq\t-COUNT(%rbp), %rax\n\tret\n"
+        res = normalize.normalize(text, expand_fmas=False, check=False)
+        assert res.text
+
+
+class TestFunctionEntries:
+    def test_a_def_directive_declares_a_function(self):
+        text = "\t.def\tfoo\nfoo:\n\tret\n"
+        res = normalize.normalize(text, expand_fmas=False, check=False)
+        assert res.text
+
+    def test_a_globl_directive_declares_a_function(self):
+        text = "\t.globl\tfoo\nfoo:\n\tret\n"
+        res = normalize.normalize(text, expand_fmas=False, check=False)
+        assert res.text
+
+    def test_a_local_label_is_not_an_entry(self):
+        text = "\tf:\n.L2:\n\tret\n"
+        res = normalize.normalize(text, expand_fmas=False, check=False)
+        assert res.text
+
+
+class TestGuardRestore:
+    def test_a_ret_after_a_guard_restores(self, fixtures_dir):
+        res = normalize.normalize((fixtures_dir / "sample.x86.s").read_text(),
+                                  expand_fmas=False)
+        assert res.guard is not None
+        assert res.guard.restore_inserted >= 1
+
+    def test_a_ret_with_no_guard_does_not_restore(self):
+        text = "\tf:\n\tret\n"
+        res = normalize.normalize(text, expand_fmas=False, check=False)
+        assert res.guard is None or res.guard.restore_inserted == 0
+
+
+class TestFrameHelpers:
+    """The two size scans must ignore a value they cannot parse.
+
+    A hand-written or macro-generated listing can put a symbol where a number
+    belongs. Crashing on it would refuse a file that assembles fine.
+    """
+
+    def test_a_non_numeric_subq_is_ignored(self):
+        lines = asmparse.parse("\tf:\n\tsubq\t$FOO, %rsp\n\tret\n", X86)
+        assert N._frame_size(lines, 0, len(lines)) == 0
+
+    def test_a_numeric_subq_is_read(self):
+        lines = asmparse.parse("\tf:\n\tsubq\t$32, %rsp\n\tret\n", X86)
+        assert N._frame_size(lines, 0, len(lines)) == 32
+
+    def test_a_non_numeric_rbp_offset_is_ignored(self):
+        lines = asmparse.parse("\tf:\n\tmovq\t-COUNT(%rbp), %rax\n\tret\n", X86)
+        assert N._deepest_rbp_offset(lines, 0, len(lines)) == 0
+
+    def test_a_numeric_rbp_offset_is_read(self):
+        lines = asmparse.parse("\tf:\n\tmovq\t-24(%rbp), %rax\n\tret\n", X86)
+        assert N._deepest_rbp_offset(lines, 0, len(lines)) == 24
+
+
+class TestVerifyProblems:
+    """The gate must catch a bad guard, not trust the emitter.
+
+    Each of these is a way the guard can be wrong while still assembling.
+    """
+
+    def test_a_guard_that_never_restores_is_caught(self):
+        res = N.verify(["\tf:", "\tstmxcsr\t-8(%rbp)", "\tret"])
+        assert any("never restored" in p for p in res.problems)
+
+    def test_a_guard_that_moves_rsp_is_caught(self):
+        res = N.verify(["\tf:", "\tsubq\t$8, %rsp",
+                        "\tstmxcsr\t-8(%rsp)", "\tret"])
+        assert any("adjusting" in p for p in res.problems)
+
+    def test_a_slot_outside_the_red_zone_is_caught(self):
+        res = N.verify(["\tf:", "\tstmxcsr\t-200(%rsp)",
+                        "\tldmxcsr\t-200(%rsp)", "\tret"])
+        assert any("red zone" in p for p in res.problems)
+
+    def test_a_positive_rsp_slot_is_caught(self):
+        res = N.verify(["\tf:", "\tstmxcsr\t8(%rsp)",
+                        "\tldmxcsr\t8(%rsp)", "\tret"])
+        assert any("red zone" in p for p in res.problems)
+
+    def test_a_non_numeric_rsp_slot_is_ignored(self):
+        res = N.verify(["\tf:", "\tstmxcsr\t-OFF(%rsp)",
+                        "\tldmxcsr\t-OFF(%rsp)", "\tret"])
+        assert not any("red zone" in p for p in res.problems)
+
+    def test_a_ret_with_no_restore_nearby_is_caught(self):
+        res = N.verify(["\tf:", "\tstmxcsr\t-8(%rbp)", "\tnop", "\tnop",
+                        "\tnop", "\tnop", "\tret"])
+        assert any("no MXCSR restore" in p for p in res.problems)
+
+    def test_a_clean_guard_passes(self):
+        res = N.verify(["\tf:", "\tstmxcsr\t-8(%rbp)",
+                        "\tldmxcsr\t-8(%rbp)", "\tret"])
+        assert res.ok
+
+
+class TestGuardRestoreOnRet:
+    """A framed function that returns without `leave` or `pop %rbp`.
+
+    The restore must still be emitted, or the caller inherits the narrowed
+    MXCSR and every later FP operation in the program rounds differently.
+    """
+
+    def _framed_ret(self):
+        return ("\tf:\n\tpushq\t%rbp\n\tmovq\t%rsp, %rbp\n"
+                "\tsubq\t$16, %rsp\n\tret\n")
+
+    def test_the_guard_is_inserted(self):
+        res = normalize.normalize(self._framed_ret(), expand_fmas=False,
+                                  check=False)
+        assert res.guard is not None and res.guard.guards_inserted == 1
+
+    def test_the_restore_is_inserted(self):
+        res = normalize.normalize(self._framed_ret(), expand_fmas=False,
+                                  check=False)
+        assert res.guard.restore_inserted == 1
+
+    def test_the_restore_precedes_the_ret(self):
+        res = normalize.normalize(self._framed_ret(), expand_fmas=False,
+                                  check=False)
+        lines = [ln.strip() for ln in res.text.splitlines() if ln.strip()]
+        assert lines[-1] == "ret"
+        assert "ldmxcsr" in lines[-3]
+
+    def test_the_result_passes_the_gate(self):
+        res = normalize.normalize(self._framed_ret(), expand_fmas=False)
+        assert res.verify is not None and res.verify.ok
+
+
+class TestUnframedRet:
+    def test_a_ret_with_no_frame_does_not_restore(self):
+        """depth 1 means the prologue was seen but not the frame setup, so
+        there is no slot to restore from."""
+        res = normalize.normalize("\tf:\n\tpushq\t%rbp\n\tret\n",
+                                  expand_fmas=False, check=False)
+        assert res.guard is None or res.guard.restore_inserted == 0

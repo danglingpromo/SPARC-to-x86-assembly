@@ -7,7 +7,7 @@ import shutil
 
 import pytest
 
-SUN = "--sun=-g -O -KPIC -DSYSV"
+from conftest import SUN
 needs_gcc = pytest.mark.skipif(shutil.which("gcc") is None,
                                reason="needs a native gcc")
 
