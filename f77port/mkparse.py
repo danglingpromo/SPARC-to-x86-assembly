@@ -672,7 +672,12 @@ def _classify_prereq(word: str, plan: BuildPlan) -> None:
         if p.is_file():
             plan.add_source(p)
         else:
-            plan.notes.append(f"source not found: {word}")
+            # The same word is classified twice: once as a rule prerequisite
+            # and once from the variable harvest. One note per missing name,
+            # or the report repeats itself and buries the other findings.
+            note = f"source not found: {word}"
+            if note not in plan.notes:
+                plan.notes.append(note)
         return
     # An object file: its source is the same stem. Record the source if it
     # exists, because that is the file a reader wants to open.

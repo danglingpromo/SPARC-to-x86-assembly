@@ -142,6 +142,11 @@ f77port compare a.sparc.s b.x86.s --strict  # ratios, leaks, loop body
 f77port compare a.sparc.s b.x86.s --receipt # one line, for relaying by hand
 f77port normalize b.x86.s -o b.new.x86.s    # rewrite one listing
 f77port pair foo.f foo.sparc.s --compile    # single file end to end
+f77port graph ./src -o callgraph.yaml       # map routines and calls
+f77port trace ./src cases/run17.dat         # rank the files to read
+f77port improve ./src spline --sun="..."    # compare, normalize, probe
+f77port numeric ./src/spline.sparc.f        # compare printed numbers
+f77port build-lib ./src --sun="..." --name mylib  # assemble the archive
 f77port doctor                              # is this machine ready?
 f77port explain                             # what a report means
 ```
@@ -199,6 +204,122 @@ diagnostic.
 
 Full reference, including what the Makefile reader understands, what it
 deliberately does not, and every tunable: [`docs/CALLGRAPH.md`](docs/CALLGRAPH.md).
+
+### When the map looks wrong
+
+A graph that is smaller than the tree suggests is usually a Makefile the reader
+could not follow, not a bug in the scan. Two flags say which:
+
+```sh
+f77port graph ./src --diagnose   # what looks wrong, and which files to open
+f77port graph ./src --digest     # a 16-character code for this exact graph
+```
+
+`--diagnose` prints a code and a ranked list of suspicions, each naming the
+files to open:
+
+```
+F9W6-78S1-0EVF-84BB
+[high] source-missing: 8 x the Makefile lists a source file that does not exist
+    Makefile: source not found: b.f
+    look at: Makefile
+[high] include-missing: 1 x an INCLUDE resolved nowhere, so any CALL inside it is missing
+    unresolved include 'trouble_sub.inc' (first seen in m.f)
+[medium] unresolved-calls: 3 calls to names nothing defines
+    MISSING1 <- L1, L2
+```
+
+The code fingerprints the **diagnosis**, not the graph, so two machines failing
+the same way print the same code even when their routine counts differ. It is
+Crockford base32 — no `I`, `L`, `O` or `U` — so it can be read off a screen and
+typed back without ambiguity.
+
+`--digest` fingerprints the graph itself, for comparing two machines:
+
+```
+H5WZ-Z6SQ-5TWZ-S96Y
+routines=3000 defined=3000 external=0 calls=8994 resolved=8994 unresolved=0 files=3000 repos=1
+```
+
+Both are path-independent: the same tree at a different location prints the same
+code. `--check CODE` compares a typed code against a tree and exits 0 or 1, so
+it works in a script.
+
+## Example workflow
+
+A wrong result, from "the program prints the wrong number" to "the archive is
+rebuilt with corrected assembly".
+
+**1. Map the program.** Follow the Makefile into the libraries it links, so a
+routine inside `libmath/` is reachable:
+
+```sh
+f77port graph ./src -o callgraph.yaml --html graph.html
+```
+
+Open `graph.html` and search for a routine to see its neighbourhood. Above 400
+routines the page becomes a browser — one neighbourhood at a time, because
+plotly draws every point on every frame and the whole graph at once is minutes
+of layout. The panel collapses with the `c` key or the arrow button.
+
+**2. Find the files that could consume the bad input.**
+
+```sh
+f77port trace ./src cases/run17.dat --files-only
+```
+
+`--files-only` prints bare paths, one per line, for piping into an editor:
+
+```sh
+f77port trace ./src cases/run17.dat --files-only | xargs $EDITOR
+```
+
+**3. Prove one routine.** `improve` is the whole chain — compare, normalize,
+report, probe — with every filename derived:
+
+```sh
+f77port improve ./src spline --sun="-g -O -KPIC -DSYSV"
+```
+
+It writes `spline.new.x86.s` and prints a verdict. Omit the name to do every set
+in the directory:
+
+```sh
+f77port improve ./src --sun="-g -O -KPIC -DSYSV"
+```
+
+**4. Check the numbers, not the instruction mix.** Two compilers can emit
+different arithmetic sequences and still be bit-identical, so the instruction
+comparison is advisory and the numeric probe is the answer:
+
+```sh
+f77port numeric ./src/spline.sparc.f
+```
+
+A reference is saved from the target machine once, then reused:
+
+```sh
+# on the Solaris box
+f77port numeric spline.f --dump-driver > spline.ref
+```
+
+**5. Rebuild the archive.** `build-lib` prefers `NAME.new.x86.s` over
+recompiling the Fortran, so the corrected assembly is what ships:
+
+```sh
+f77port build-lib ./src --sun="-g -O -KPIC -DSYSV" --name mylib
+```
+
+**6. Relay the result.** On a machine whose files cannot be copied off, the
+receipt is one line under 100 characters:
+
+```sh
+f77port analyze . spline --receipt --sun="-g -O -KPIC -DSYSV"
+```
+
+```
+spline: PASS mix=clean dev=0.000 sp=2 x86=2 unf=1.00 loop=0.00
+```
 
 ## What normalization does
 
@@ -308,5 +429,5 @@ as bit-identity.
 |---|---|
 | [`docs/MANUAL.md`](docs/MANUAL.md) | workflow, exit codes, source porting, flags, numerics, Fortran/C boundary |
 | [`docs/ASM_WORKFLOW.md`](docs/ASM_WORKFLOW.md) | command reference, report interpretation, build splicing |
-| [`docs/FLOATING_POINT.md`](docs/FLOATING_POINT.md) | numerics contract, measured drift |
+| [`docs/CALLGRAPH.md`](docs/CALLGRAPH.md) | the Makefile reader, what it follows and what it refuses, every tunable |
 | [`docs/FLOATING_POINT.md`](docs/FLOATING_POINT.md) | numerics contract, measured drift |

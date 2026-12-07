@@ -192,3 +192,15 @@ class TestPrereqClassification:
     def test_object_without_a_source_is_ignored(self, tmp_path):
         mf = write(tmp_path, "Makefile", "prog: ghost.o\n")
         assert mkparse.read_makefile(mf).sources == []
+
+
+class TestMissingSourceNote:
+    def test_a_missing_source_is_noted_once(self, tmp_path):
+        """The same word is classified twice -- as a rule prerequisite and
+        from the variable harvest -- so the note must be deduplicated."""
+        (tmp_path / "Makefile").write_text(
+            "SRC = a.f b.f\nall: $(SRC)\n")
+        (tmp_path / "a.f").write_text("      SUBROUTINE A\n      END\n")
+        plan = mkparse.read_makefile(tmp_path / "Makefile")
+        notes = [n for n in plan.notes if "b.f" in n]
+        assert len(notes) == 1
