@@ -1,0 +1,4 @@
+      COMMON /ABCD/     OKAY123,     OKAY234,
+     *     OKAY345(50)
+C
+      REAL*4    OKAY345, OKAY123, OKAY234

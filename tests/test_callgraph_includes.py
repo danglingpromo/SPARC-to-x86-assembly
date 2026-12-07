@@ -8,10 +8,21 @@ Makefile is the authority: ``-I`` is where a project puts its ``.inc`` and
 from __future__ import annotations
 
 import pathlib
+import shutil
 
 import pytest
 
 from f77port import callgraph, mkparse
+
+#: The real global declaration file from the target tree: a COMMON block with a
+#: continuation line, a comment, and a ``REAL*4`` declaration. It is the shape
+#: every F77 library has, and the shape that used to be misread. Its spacing is
+#: deliberately messy and must not be tidied.
+FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+REAL_INC = FIXTURES / "trouble_sub.inc"
+#: A real SPARC routine, and a caller that keeps its globals in REAL_INC.
+REAL_SUB = FIXTURES / "trouble_sub.f"
+REAL_CALLER = FIXTURES / "uses_globals.f"
 
 
 def write(root: pathlib.Path, name: str, text: str) -> pathlib.Path:
@@ -19,6 +30,13 @@ def write(root: pathlib.Path, name: str, text: str) -> pathlib.Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(text)
     return p
+
+
+def node(g, name: str):
+    """The node called *name*. Keys carry the file, so a bare name is not one."""
+    hits = [n for n in g.nodes.values() if n.name == name]
+    assert len(hits) == 1, f"expected one {name}, got {[n.key for n in hits]}"
+    return hits[0]
 
 
 class TestIncludeDirsFromMakefile:
@@ -130,6 +148,137 @@ prog: $(SRC)
         g = callgraph.build([tmp_path])
         assert "run -> scale" not in g.unresolved
         assert "scale -> helper" not in g.unresolved
+
+
+class TestRealGlobalDeclarationFile:
+    """``trouble_sub.inc`` is a real file from the target tree.
+
+    It is a COMMON block with a continuation line, a comment, and a ``REAL*4``
+    declaration -- the shape every F77 library keeps its globals in. A
+    declaration file must contribute no routines and no calls, and must not
+    stop the includer's own calls from being found.
+    """
+
+    def _tree(self, tmp_path):
+        shutil.copy(REAL_INC, tmp_path / "trouble_sub.inc")
+        write(tmp_path, "Makefile", "SRC = $(wildcard *.f)\nprog: $(SRC)\n")
+        return tmp_path
+
+    def test_the_declaration_file_contributes_no_routines(self, tmp_path):
+        self._tree(tmp_path)
+        write(tmp_path, "a.f",
+              "      SUBROUTINE A(N)\n      INTEGER N\n"
+              "      INCLUDE 'trouble_sub.inc'\n      END\n")
+        g = callgraph.build([tmp_path])
+        assert {n.name for n in g.nodes.values()} == {"A"}
+
+    def test_the_common_block_names_are_not_calls(self, tmp_path):
+        self._tree(tmp_path)
+        write(tmp_path, "a.f",
+              "      SUBROUTINE A(N)\n      INTEGER N\n"
+              "      INCLUDE 'trouble_sub.inc'\n      END\n")
+        g = callgraph.build([tmp_path])
+        assert g.unresolved == []
+        assert node(g, "A").calls == []
+
+    def test_the_includers_own_calls_are_still_found(self, tmp_path):
+        self._tree(tmp_path)
+        write(tmp_path, "a.f",
+              "      SUBROUTINE A(N)\n      INTEGER N\n"
+              "      INCLUDE 'trouble_sub.inc'\n      CALL B(N)\n      END\n")
+        write(tmp_path, "b.f", "      SUBROUTINE B(N)\n      INTEGER N\n"
+                              "      END\n")
+        g = callgraph.build([tmp_path])
+        assert g.unresolved == []
+        assert node(g, "A").calls == ["B"]
+
+    def test_a_call_inside_the_shared_file_reaches_every_includer(self,
+                                                                  tmp_path):
+        """A CALL in a shared include is a call the program makes, once per
+        file that includes it -- which is what the compiler produces."""
+        self._tree(tmp_path)
+        with (tmp_path / "trouble_sub.inc").open("a") as fh:
+            fh.write("      CALL SETUP(1)\n")
+        for i in range(3):
+            write(tmp_path, f"u{i}.f",
+                  f"      SUBROUTINE U{i}(N)\n      INTEGER N\n"
+                  f"      INCLUDE 'trouble_sub.inc'\n      END\n")
+        write(tmp_path, "setup.f", "      SUBROUTINE SETUP(N)\n"
+                                   "      INTEGER N\n      END\n")
+        g = callgraph.build([tmp_path])
+        assert g.unresolved == []
+        for i in range(3):
+            assert node(g, f"U{i}").calls == ["SETUP"]
+
+    def test_the_file_is_found_through_a_dash_i(self, tmp_path):
+        """The real layout: the .inc lives in include/, the sources in src/."""
+        write(tmp_path, "Makefile", """\
+SRC = $(wildcard src/*.f)
+prog: $(SRC)
+\tf77 -Iinclude -o prog $(SRC)
+""")
+        (tmp_path / "include").mkdir()
+        shutil.copy(REAL_INC, tmp_path / "include" / "trouble_sub.inc")
+        write(tmp_path, "src/a.f",
+              "      SUBROUTINE A(N)\n      INTEGER N\n"
+              "      INCLUDE 'trouble_sub.inc'\n      CALL B(N)\n      END\n")
+        write(tmp_path, "src/b.f", "      SUBROUTINE B(N)\n      INTEGER N\n"
+                                   "      END\n")
+        g = callgraph.build([tmp_path])
+        assert g.unresolved == []
+        assert node(g, "A").calls == ["B"]
+
+    def test_a_missing_global_file_is_reported_not_guessed(self, tmp_path):
+        write(tmp_path, "Makefile", "SRC = $(wildcard *.f)\nprog: $(SRC)\n")
+        write(tmp_path, "a.f",
+              "      SUBROUTINE A(N)\n      INTEGER N\n"
+              "      INCLUDE 'trouble_sub.inc'\n      END\n")
+        g = callgraph.build([tmp_path])
+        assert any("trouble_sub.inc" in n for n in g.notes)
+
+
+class TestRealRoutineThroughTheRealInclude:
+    """The real pair: ``trouble_sub.f`` and a caller that includes the real
+    ``trouble_sub.inc``. This is the whole path -- messy fixed-form source, a
+    shared declaration file, and a cross-file call -- on data from the target
+    machine rather than a shape invented for the test.
+    """
+
+    def _tree(self, tmp_path):
+        for src in (REAL_INC, REAL_SUB, REAL_CALLER):
+            shutil.copy(src, tmp_path / src.name)
+        write(tmp_path, "Makefile", "SRC = $(wildcard *.f)\nprog: $(SRC)\n")
+        return callgraph.build([tmp_path])
+
+    def test_both_real_routines_are_found(self, tmp_path):
+        g = self._tree(tmp_path)
+        assert {n.name for n in g.nodes.values()} == {"TROUBLE", "USEGLOB"}
+
+    def test_the_real_call_resolves(self, tmp_path):
+        g = self._tree(tmp_path)
+        assert g.unresolved == []
+        assert node(g, "USEGLOB").calls == ["TROUBLE"]
+
+    def test_the_messy_common_block_adds_no_routines(self, tmp_path):
+        """The continuation line and the REAL*4 must not read as definitions."""
+        g = self._tree(tmp_path)
+        assert len(g.nodes) == 2
+
+    def test_the_common_block_names_are_not_calls(self, tmp_path):
+        g = self._tree(tmp_path)
+        assert node(g, "USEGLOB").calls == ["TROUBLE"]
+
+    def test_the_real_routine_is_attributed_to_its_own_file(self, tmp_path):
+        g = self._tree(tmp_path)
+        assert node(g, "TROUBLE").file.name == "trouble_sub.f"
+
+    def test_the_caller_is_attributed_to_its_own_file(self, tmp_path):
+        g = self._tree(tmp_path)
+        assert node(g, "USEGLOB").file.name == "uses_globals.f"
+
+    def test_the_include_is_not_a_routine_of_its_own(self, tmp_path):
+        g = self._tree(tmp_path)
+        assert "trouble_sub.inc" not in {n.file.name for n in g.nodes.values()}
 
 
 class TestNestedWithIncludes:
