@@ -92,6 +92,39 @@ class TestSubstitutionReferences:
 
 
 class TestFunctions:
+    """One table for the make functions the reader implements.
+
+    Each row is a variable assignment and the value make would give it. A
+    failure names the function, which is more useful than a test name that
+    repeats the expression.
+    """
+
+    CASES = [
+        ("patsubst", "$(patsubst %.f,%.o,a.f b.f)", "a.o b.o"),
+        ("addprefix", "$(addprefix obj/,a.o b.o)", "obj/a.o obj/b.o"),
+        ("addsuffix", "$(addsuffix .o,a b)", "a.o b.o"),
+        ("notdir", "$(notdir src/a.f lib/b.f)", "a.f b.f"),
+        ("basename", "$(basename src/a.f)", "src/a"),
+        ("subst", "$(subst a,b,aaa)", "bbb"),
+        ("strip", "$(strip  a   b  )", "a b"),
+        ("sort", "$(sort b a b)", "a b"),
+        ("filter", "$(filter %.f,a.f b.c c.f)", "a.f c.f"),
+        ("filter-out", "$(filter-out %.f,a.f b.c)", "b.c"),
+        ("firstword", "$(firstword x y z)", "x"),
+        ("lastword", "$(lastword x y z)", "z"),
+        ("word", "$(word 2,x y z)", "y"),
+        ("words", "$(words x y z)", "3"),
+        ("if true", "$(if x,yes,no)", "yes"),
+        ("if false", "$(if ,yes,no)", "no"),
+        ("foreach", "$(foreach d,a b,$(d)/x)", "a/x b/x"),
+    ]
+
+    @pytest.mark.parametrize("label,expr,expected", CASES,
+                             ids=[c[0] for c in CASES])
+    def test_a_function_expands(self, tmp_path, label, expr, expected):
+        mf = write(tmp_path, "Makefile", f"P = {expr}\n")
+        assert mkparse.read_makefile(mf).value("P") == expected
+
     def test_wildcard(self, tmp_path):
         touch(tmp_path, "src/a.f")
         touch(tmp_path, "src/b.f")
@@ -99,73 +132,6 @@ class TestFunctions:
         plan = mkparse.read_makefile(mf)
         assert "a.f" in plan.value("SRC")
         assert "b.f" in plan.value("SRC")
-
-    def test_patsubst(self, tmp_path):
-        mf = write(tmp_path, "Makefile",
-                   "OBJ = $(patsubst %.f,%.o,a.f b.f)\n")
-        assert mkparse.read_makefile(mf).value("OBJ") == "a.o b.o"
-
-    def test_addprefix(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(addprefix obj/,a.o b.o)\n")
-        assert mkparse.read_makefile(mf).value("P") == "obj/a.o obj/b.o"
-
-    def test_addsuffix(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(addsuffix .o,a b)\n")
-        assert mkparse.read_makefile(mf).value("P") == "a.o b.o"
-
-    def test_notdir(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(notdir src/a.f lib/b.f)\n")
-        assert mkparse.read_makefile(mf).value("P") == "a.f b.f"
-
-    def test_basename(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(basename src/a.f)\n")
-        assert mkparse.read_makefile(mf).value("P") == "src/a"
-
-    def test_subst(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(subst a,b,aaa)\n")
-        assert mkparse.read_makefile(mf).value("P") == "bbb"
-
-    def test_strip(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(strip  a   b  )\n")
-        assert mkparse.read_makefile(mf).value("P") == "a b"
-
-    def test_sort_deduplicates(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(sort b a b)\n")
-        assert mkparse.read_makefile(mf).value("P") == "a b"
-
-    def test_filter(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(filter %.f,a.f b.c c.f)\n")
-        assert mkparse.read_makefile(mf).value("P") == "a.f c.f"
-
-    def test_filter_out(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "P = $(filter-out %.f,a.f b.c)\n")
-        assert mkparse.read_makefile(mf).value("P") == "b.c"
-
-    def test_firstword_lastword(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "A = $(firstword x y z)\n"
-                                        "B = $(lastword x y z)\n")
-        plan = mkparse.read_makefile(mf)
-        assert plan.value("A") == "x"
-        assert plan.value("B") == "z"
-
-    def test_word_and_words(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "A = $(word 2,x y z)\n"
-                                        "B = $(words x y z)\n")
-        plan = mkparse.read_makefile(mf)
-        assert plan.value("A") == "y"
-        assert plan.value("B") == "3"
-
-    def test_if_function(self, tmp_path):
-        mf = write(tmp_path, "Makefile", "A = $(if x,yes,no)\n"
-                                        "B = $(if ,yes,no)\n")
-        plan = mkparse.read_makefile(mf)
-        assert plan.value("A") == "yes"
-        assert plan.value("B") == "no"
-
-    def test_foreach(self, tmp_path):
-        mf = write(tmp_path, "Makefile",
-                   "P = $(foreach d,a b,$(d)/x)\n")
-        assert mkparse.read_makefile(mf).value("P") == "a/x b/x"
 
 
 class TestShellIsNeverRun:

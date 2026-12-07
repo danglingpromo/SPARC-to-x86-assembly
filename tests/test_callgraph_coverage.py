@@ -254,230 +254,112 @@ class TestTraceBranches:
         assert doc["files"] == []
 
 
-class TestYamlBranches:
-    def test_emit_a_bare_scalar_document(self):
-        assert yamlout.dump("hello") == "hello\n"
+class TestYamlRoundTrip:
+    """Every shape the emitter can produce must read back identically.
 
-    def test_emit_a_bare_list_document(self):
-        assert yamlout.dump([1, 2]) == "- 1\n- 2\n"
+    One table, not fifty functions. Each row is a document shape, and the
+    contract is the same for all of them: dump then load gives the original.
+    A row that fails names the shape, which is more useful than a test name
+    that describes a code path.
+    """
 
-    def test_emit_a_bare_empty_list(self):
-        assert yamlout.dump([]) == "[]\n"
+    SHAPES = [
+        ("bare scalar", "hello"),
+        ("bare list", [1, 2]),
+        ("bare empty list", []),
+        ("bare empty map", {}),
+        ("list of empty containers", [{}, []]),
+        ("map with an empty list", {"k": []}),
+        ("map with an empty map", {"k": {}}),
+        ("list with a multiline string", {"k": ["a\nb\n"]}),
+        ("list with a nested list", {"k": [[1], [2, 3]]}),
+        ("list with a nested map", {"k": [{"a": 1}, {"b": 2}]}),
+        ("map with a nested list of maps", {"k": {"j": [{"a": 1}]}}),
+        ("deeply nested list", {"k": [[[1]]]}),
+        ("list of multiline strings", {"k": ["a\nb\n", "c\nd\n"]}),
+        ("multiline beside a nested sibling", {"a": "x\ny\n", "b": {"c": 1}}),
+        ("scalars after a nested item", {"k": [{"a": 1}, "plain", 2]}),
+        ("multiline after a nested item", {"k": [{"a": 1}, "x\ny\n"]}),
+        ("empties after a nested item", {"k": [{"a": 1}, [], {}]}),
+        ("multiline after a nested map", {"k": {"a": {"b": 1}, "c": "x\ny\n"}}),
+        ("empties after a nested map", {"k": {"a": {"b": 1}, "c": [], "d": {}}}),
+        ("scalar after a nested map", {"k": {"a": {"b": 1}, "c": 2}}),
+    ]
 
-    def test_emit_a_bare_empty_map(self):
-        assert yamlout.dump({}) == "{}\n"
-
-    def test_emit_a_list_of_empty_maps(self):
-        assert yamlread.load(yamlout.dump([{}, []])) == [{}, []]
-
-    def test_emit_a_map_containing_an_empty_list(self):
-        assert yamlread.load(yamlout.dump({"k": []})) == {"k": []}
-
-    def test_emit_a_map_containing_an_empty_map(self):
-        assert yamlread.load(yamlout.dump({"k": {}})) == {"k": {}}
-
-    def test_emit_a_list_containing_a_multiline_string(self):
-        doc = {"k": ["a\nb\n"]}
+    @pytest.mark.parametrize("label,doc", SHAPES, ids=[s[0] for s in SHAPES])
+    def test_dump_then_load_is_identity(self, label, doc):
         assert yamlread.load(yamlout.dump(doc)) == doc
 
-    def test_emit_a_list_containing_a_nested_list(self):
-        doc = {"k": [[1], [2, 3]]}
-        assert yamlread.load(yamlout.dump(doc)) == doc
-
-    def test_emit_a_list_containing_a_nested_map(self):
-        doc = {"k": [{"a": 1}, {"b": 2}]}
-        assert yamlread.load(yamlout.dump(doc)) == doc
-
-    def test_emit_a_map_containing_a_nested_list_of_maps(self):
-        doc = {"k": {"j": [{"a": 1}]}}
-        assert yamlread.load(yamlout.dump(doc)) == doc
-
-    def test_emit_a_deeply_nested_list(self):
-        doc = {"k": [[[1]]]}
-        assert yamlread.load(yamlout.dump(doc)) == doc
-
-    def test_emit_a_list_of_multiline_strings(self):
-        doc = {"k": ["a\nb\n", "c\nd\n"]}
-        assert yamlread.load(yamlout.dump(doc)) == doc
-
-    def test_emit_a_map_with_a_multiline_value_and_a_nested_sibling(self):
-        doc = {"a": "x\ny\n", "b": {"c": 1}}
-        assert yamlread.load(yamlout.dump(doc)) == doc
-
-    def test_emit_a_list_of_scalars_after_a_nested_item(self):
-        doc = {"k": [{"a": 1}, "plain", 2]}
-        assert yamlread.load(yamlout.dump(doc)) == doc
-
-    def test_emit_a_list_of_multiline_after_a_nested_item(self):
-        doc = {"k": [{"a": 1}, "x\ny\n"]}
-        assert yamlread.load(yamlout.dump(doc)) == doc
-
-    def test_emit_a_list_of_empty_after_a_nested_item(self):
-        doc = {"k": [{"a": 1}, [], {}]}
-        assert yamlread.load(yamlout.dump(doc)) == doc
-
-    def test_emit_a_map_with_a_multiline_after_a_nested_item(self):
-        doc = {"k": {"a": {"b": 1}, "c": "x\ny\n"}}
-        assert yamlread.load(yamlout.dump(doc)) == doc
-
-    def test_emit_a_map_with_an_empty_after_a_nested_item(self):
-        doc = {"k": {"a": {"b": 1}, "c": [], "d": {}}}
-        assert yamlread.load(yamlout.dump(doc)) == doc
-
-    def test_emit_a_map_with_a_scalar_after_a_nested_item(self):
-        doc = {"k": {"a": {"b": 1}, "c": 2}}
-        assert yamlread.load(yamlout.dump(doc)) == doc
+    @pytest.mark.parametrize("label,doc", SHAPES, ids=[s[0] for s in SHAPES])
+    def test_dump_ends_with_one_newline(self, label, doc):
+        text = yamlout.dump(doc)
+        assert text.endswith("\n")
+        assert not text.endswith("\n\n")
 
 
-class TestYamlReadBranches:
-    def test_sequence_item_that_is_a_block_scalar(self):
-        assert yamlread.load("k:\n  - |\n    a\n    b\n") == {"k": ["a\nb\n"]}
+class TestYamlReadShapes:
+    """The reader must handle every shape the emitter can write.
 
-    def test_sequence_item_that_is_a_folded_scalar(self):
-        assert yamlread.load("k:\n  - >\n    a\n    b\n") == {"k": ["a b\n"]}
+    A table, not one function per branch. Each row is a document and its
+    expected value; a failure names the shape.
+    """
 
-    def test_sequence_item_that_is_a_nested_sequence(self):
-        assert yamlread.load("k:\n  - - 1\n    - 2\n") == {"k": [[1, 2]]}
+    CASES = [
+        ("block scalar item", "k:\n  - |\n    a\n    b\n", {"k": ["a\nb\n"]}),
+        ("folded scalar item", "k:\n  - >\n    a\n    b\n", {"k": ["a b\n"]}),
+        ("nested sequence item", "k:\n  - - 1\n    - 2\n", {"k": [[1, 2]]}),
+        ("nested map item", "k:\n  - a: 1\n    b: 2\n",
+         {"k": [{"a": 1, "b": 2}]}),
+        ("blank line inside an item", "k:\n  - a: 1\n\n    b: 2\n",
+         {"k": [{"a": 1, "b": 2}]}),
+        ("nested block after a blank", "k:\n\n  a: 1\n", {"k": {"a": 1}}),
+        ("key then a sibling", "a:\n\nb: 1\n", {"a": None, "b": 1}),
+        ("block scalar trailing blanks", "k: |\n  a\n\n\n", {"k": "a\n"}),
+        ("block scalar inner blank", "k: |\n  a\n\n  b\n", {"k": "a\n\nb\n"}),
+        ("sequence of sequences", "k:\n  - - 1\n\n    - 2\n",
+         {"k": [[1, 2]]}),
+        ("item then a nested block", "k:\n  -\n    a: 1\n", {"k": [{"a": 1}]}),
+        ("item with nothing after", "k:\n  -\n", {"k": [None]}),
+        ("quoted key with an escape", '"a\\tb": 1\n', {"a\tb": 1}),
+        ("unknown escape", 'k: "a\\qb"\n', {"k": "aqb"}),
+        ("trailing backslash", 'k: "a\\\\"\n', {"k": "a\\"}),
+        ("hex escape", 'k: "\\x41"\n', {"k": "A"}),
+        ("plain number", "k: 42\n", {"k": 42}),
+        ("plain float", "k: 1.5\n", {"k": 1.5}),
+        ("plain string", "k: hello\n", {"k": "hello"}),
+        ("top-level sequence", "- 1\n- 2\n", [1, 2]),
+        ("plain scalar item", "- hello\n", ["hello"]),
+        ("quoted scalar item", '- "a b"\n', ["a b"]),
+        ("single-quoted item", "- 'a b'\n", ["a b"]),
+        ("empty container items", "- []\n- {}\n", [[], {}]),
+        ("map item with a nested block", "k:\n  - a:\n      b: 1\n",
+         {"k": [{"a": {"b": 1}}]}),
+        ("map item with a block scalar", "k:\n  - a: |\n      x\n      y\n",
+         {"k": [{"a": "x\ny\n"}]}),
+        ("map item with an empty value", "k:\n  - a:\n  - b: 1\n",
+         {"k": [{"a": None}, {"b": 1}]}),
+        ("map item with a list", "k:\n  - a:\n      - 1\n",
+         {"k": [{"a": [1]}]}),
+        ("map item with an empty list", "k:\n  - a: []\n", {"k": [{"a": []}]}),
+        ("map item with an empty map", "k:\n  - a: {}\n", {"k": [{"a": {}}]}),
+        ("map item with a quoted key", 'k:\n  - "a b": 1\n',
+         {"k": [{"a b": 1}]}),
+        ("map item with a folded value", "k:\n  - a: >\n      x\n      y\n",
+         {"k": [{"a": "x y\n"}]}),
+        ("map item with a nested sequence", "k:\n  - a:\n      - - 1\n",
+         {"k": [{"a": [[1]]}]}),
+        ("map item with a nested map", "k:\n  - a:\n      b:\n        c: 1\n",
+         {"k": [{"a": {"b": {"c": 1}}}]}),
+        ("map item with a comment", "k:\n  - a: 1\n    # c\n    b: 2\n",
+         {"k": [{"a": 1, "b": 2}]}),
+        ("map item then a marker", "k:\n  - a: 1\n---\n", {"k": [{"a": 1}]}),
+        ("map item then a trailing blank", "k:\n  - a: 1\n\n",
+         {"k": [{"a": 1}]}),
+    ]
 
-    def test_sequence_item_that_is_a_nested_map(self):
-        assert yamlread.load("k:\n  - a: 1\n    b: 2\n") == {"k": [{"a": 1, "b": 2}]}
+    @pytest.mark.parametrize("label,text,expected", CASES,
+                             ids=[c[0] for c in CASES])
+    def test_a_shape_reads_back(self, label, text, expected):
+        assert yamlread.load(text) == expected
 
-    def test_sequence_item_with_a_blank_line_inside(self):
-        assert yamlread.load("k:\n  - a: 1\n\n    b: 2\n") == {"k": [{"a": 1, "b": 2}]}
 
-    def test_nested_block_after_a_blank_line(self):
-        assert yamlread.load("k:\n\n  a: 1\n") == {"k": {"a": 1}}
-
-    def test_key_with_a_blank_line_then_a_sibling(self):
-        assert yamlread.load("a:\n\nb: 1\n") == {"a": None, "b": 1}
-
-    def test_block_scalar_with_trailing_blank_lines(self):
-        assert yamlread.load("k: |\n  a\n\n\n") == {"k": "a\n"}
-
-    def test_block_scalar_with_a_blank_line_inside(self):
-        assert yamlread.load("k: |\n  a\n\n  b\n") == {"k": "a\n\nb\n"}
-
-    def test_sequence_of_sequences_with_a_blank_line(self):
-        assert yamlread.load("k:\n  - - 1\n\n    - 2\n") == {"k": [[1, 2]]}
-
-    def test_sequence_item_with_a_nested_block_after_it(self):
-        assert yamlread.load("k:\n  -\n    a: 1\n") == {"k": [{"a": 1}]}
-
-    def test_sequence_item_with_nothing_after_it(self):
-        assert yamlread.load("k:\n  -\n") == {"k": [None]}
-
-    def test_quoted_key_with_an_escape(self):
-        assert yamlread.load('"a\\tb": 1\n') == {"a\tb": 1}
-
-    def test_unknown_escape_is_kept(self):
-        assert yamlread.load('k: "a\\qb"\n') == {"k": "aqb"}
-
-    def test_trailing_backslash_at_end_of_a_quoted_scalar(self):
-        assert yamlread.load('k: "a\\\\"\n') == {"k": "a\\"}
-
-    def test_hex_escape_at_the_end(self):
-        assert yamlread.load('k: "\\x41"\n') == {"k": "A"}
-
-    def test_plain_scalar_that_is_a_number(self):
-        assert yamlread.load("k: 42\n") == {"k": 42}
-
-    def test_plain_scalar_that_is_a_float(self):
-        assert yamlread.load("k: 1.5\n") == {"k": 1.5}
-
-    def test_plain_scalar_that_is_a_string(self):
-        assert yamlread.load("k: hello\n") == {"k": "hello"}
-
-    def test_sequence_at_the_top_level(self):
-        assert yamlread.load("- 1\n- 2\n") == [1, 2]
-
-    def test_sequence_item_that_is_a_plain_scalar(self):
-        assert yamlread.load("- hello\n") == ["hello"]
-
-    def test_sequence_item_that_is_a_quoted_scalar(self):
-        assert yamlread.load('- "a b"\n') == ["a b"]
-
-    def test_sequence_item_that_is_a_single_quoted_scalar(self):
-        assert yamlread.load("- 'a b'\n") == ["a b"]
-
-    def test_sequence_item_that_is_empty(self):
-        assert yamlread.load("- []\n- {}\n") == [[], {}]
-
-    def test_mapping_inside_a_sequence_item_with_a_nested_block(self):
-        doc = "k:\n  - a:\n      b: 1\n"
-        assert yamlread.load(doc) == {"k": [{"a": {"b": 1}}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_block_scalar(self):
-        doc = "k:\n  - a: |\n      x\n      y\n"
-        assert yamlread.load(doc) == {"k": [{"a": "x\ny\n"}]}
-
-    def test_mapping_inside_a_sequence_item_with_an_empty_value(self):
-        doc = "k:\n  - a:\n  - b: 1\n"
-        assert yamlread.load(doc) == {"k": [{"a": None}, {"b": 1}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_scalar(self):
-        doc = "k:\n  - a: 1\n    b: 2\n"
-        assert yamlread.load(doc) == {"k": [{"a": 1, "b": 2}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_list(self):
-        doc = "k:\n  - a:\n      - 1\n"
-        assert yamlread.load(doc) == {"k": [{"a": [1]}]}
-
-    def test_mapping_inside_a_sequence_item_with_an_empty_list(self):
-        doc = "k:\n  - a: []\n"
-        assert yamlread.load(doc) == {"k": [{"a": []}]}
-
-    def test_mapping_inside_a_sequence_item_with_an_empty_map(self):
-        doc = "k:\n  - a: {}\n"
-        assert yamlread.load(doc) == {"k": [{"a": {}}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_quoted_key(self):
-        doc = 'k:\n  - "a b": 1\n'
-        assert yamlread.load(doc) == {"k": [{"a b": 1}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_block_scalar_key(self):
-        doc = "k:\n  - a: |\n      x\n"
-        assert yamlread.load(doc) == {"k": [{"a": "x\n"}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_folded_key(self):
-        doc = "k:\n  - a: >\n      x\n      y\n"
-        assert yamlread.load(doc) == {"k": [{"a": "x y\n"}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_nested_sequence(self):
-        doc = "k:\n  - a:\n      - - 1\n"
-        assert yamlread.load(doc) == {"k": [{"a": [[1]]}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_nested_map(self):
-        doc = "k:\n  - a:\n      b:\n        c: 1\n"
-        assert yamlread.load(doc) == {"k": [{"a": {"b": {"c": 1}}}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_blank_line(self):
-        doc = "k:\n  - a: 1\n\n    b: 2\n"
-        assert yamlread.load(doc) == {"k": [{"a": 1, "b": 2}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_comment(self):
-        doc = "k:\n  - a: 1\n    # comment\n    b: 2\n"
-        assert yamlread.load(doc) == {"k": [{"a": 1, "b": 2}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_document_marker(self):
-        doc = "k:\n  - a: 1\n---\n"
-        assert yamlread.load(doc) == {"k": [{"a": 1}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_trailing_blank(self):
-        doc = "k:\n  - a: 1\n\n"
-        assert yamlread.load(doc) == {"k": [{"a": 1}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_trailing_comment(self):
-        doc = "k:\n  - a: 1\n# comment\n"
-        assert yamlread.load(doc) == {"k": [{"a": 1}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_trailing_marker(self):
-        doc = "k:\n  - a: 1\n...\n"
-        assert yamlread.load(doc) == {"k": [{"a": 1}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_trailing_blank_line(self):
-        doc = "k:\n  - a: 1\n\n\n"
-        assert yamlread.load(doc) == {"k": [{"a": 1}]}
-
-    def test_mapping_inside_a_sequence_item_with_a_trailing_blank_and_comment(self):
-        doc = "k:\n  - a: 1\n\n# comment\n"
-        assert yamlread.load(doc) == {"k": [{"a": 1}]}

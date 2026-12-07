@@ -50,9 +50,14 @@ class TestYamlReaderEdges:
     def test_key_with_no_value(self):
         assert yamlread.load("k:\n") == {"k": None}
 
-    def test_unreadable_line_raises(self):
+    def test_a_bare_scalar_document_is_read(self):
+        """A document may be a scalar, not only a mapping or a sequence."""
+        assert yamlread.load("  not a key\n") == "not a key"
+
+    def test_a_line_that_is_neither_key_nor_item_raises(self):
+        """Inside a block, a line with no colon and no dash is unreadable."""
         with pytest.raises(yamlread.YamlError):
-            yamlread.load("  not a key\n")
+            yamlread.load("a: 1\nnot a key\n")
 
     def test_quoted_key(self):
         assert yamlread.load('"a b": 1\n') == {"a b": 1}

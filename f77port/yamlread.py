@@ -308,5 +308,14 @@ def load(text: str) -> object:
         i += 1
     if i >= len(lines):
         return None
-    value, _ = _parse_block(lines, i, lines[i].indent)
+    # A document may be a bare scalar or an empty container, not only a
+    # mapping or a sequence. ``dump("hello")`` writes ``hello`` and
+    # ``dump([])`` writes ``[]``; treating every root as a block raised
+    # "cannot read line" on both.
+    first = lines[i]
+    if len(lines) - i == 1 and not (first.text == "-"
+                                    or first.text.startswith("- ")):
+        if _split_key(first.text) is None:
+            return _scalar(first.text)
+    value, _ = _parse_block(lines, i, first.indent)
     return value
