@@ -51,8 +51,9 @@ outputs:
     sp.add_argument("roots", nargs="+", metavar="DIR",
                     help="source tree(s) to map; each is scanned, and its "
                          "Makefile decides which files belong to the build")
-    sp.add_argument("-o", "--out", metavar="FILE", default="callgraph.yaml",
-                    help="YAML document to write (default: callgraph.yaml)")
+    sp.add_argument("-o", "--out", metavar="FILE", default=None,
+                    help="YAML document to write (default: callgraph.yaml, "
+                         "or nothing when --digest/--check is used alone)")
     sp.add_argument("--also", action="append", default=[], metavar="DIR",
                     help="extra tree to include even if no Makefile names it")
     sp.add_argument("--no-makefile", action="store_true",
@@ -312,21 +313,32 @@ def run(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 2
 
-    # --digest is a diagnostic: it prints one line and writes nothing, so it
-    # can be run on a machine whose files cannot be copied off.
+    # --digest and --check are diagnostics, not outputs. They print and then
+    # fall through, so `--digest -o g.yaml --html g.html` still writes the
+    # files it was asked for. Returning here silently dropped them, which is
+    # the worst kind of bug: the command succeeded and produced nothing.
     if args.digest:
         _print_digest(graph)
-        return 0
 
     if args.check:
-        return _check(graph, args.check)
+        status = _check(graph, args.check)
+        if status != 0:
+            return status
 
     doc = document(graph, args.roots)
+
+    # A diagnostic run writes nothing it was not asked for. `--digest` alone
+    # must not leave a callgraph.yaml behind on a machine where the point was
+    # to read one line off the screen.
+    diagnostic_only = (args.digest or args.check) and not (
+        args.out or args.html or args.mermaid or args.json)
+    if diagnostic_only:
+        return 0
 
     if args.json:
         print(json.dumps(doc, indent=2))
     else:
-        out = pathlib.Path(args.out)
+        out = pathlib.Path(args.out or "callgraph.yaml")
         out.write_text(yamlout.dump(doc))
         print(f"wrote {out}")
 

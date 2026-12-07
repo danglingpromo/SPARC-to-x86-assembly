@@ -120,6 +120,25 @@ class TestGraphCommand:
         assert code == 0
         assert {p.name for p in project.iterdir()} == before
 
+    def test_digest_does_not_suppress_the_outputs_it_is_given(self, run_cli,
+                                                              project):
+        """`--digest -o g.yaml --html g.html` must write both. Returning early
+        made the command succeed and produce nothing."""
+        code, out, _ = run_cli(["graph", str(project), "--digest",
+                                "-o", str(project / "g.yaml"),
+                                "--html", str(project / "g.html"),
+                                "--mermaid", str(project / "g.mmd")])
+        assert code == 0
+        assert (project / "g.yaml").is_file()
+        assert (project / "g.html").is_file()
+        assert (project / "g.mmd").is_file()
+        assert "routines=" in out
+
+    def test_plain_graph_still_writes_the_default_file(self, run_cli, project):
+        code, _, _ = run_cli(["graph", "."], cwd=project)
+        assert code == 0
+        assert (project / "callgraph.yaml").is_file()
+
     def test_digest_ignores_where_the_tree_lives(self, run_cli, project,
                                                  tmp_path_factory):
         """Two machines that scanned the same tree must print the same line,
