@@ -71,9 +71,14 @@ def _numbers_in(text: str) -> set[str]:
 #: would lose the strongest evidence a namelist input offers.
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
-#: Weights. Tuned so a name match outranks a number match, which outranks
-#: proximity, which outranks "reads input". The absolute values do not matter;
-#: the ordering does, and it is asserted in the tests.
+#: Default weights. Tuned so a name match outranks a number match, which
+#: outranks proximity, which outranks "reads input". The absolute values do not
+#: matter; the ordering does, and it is asserted in the tests.
+#:
+#: These are defaults, not the last word: ``graph.weights`` in the config file
+#: overrides any of them, because a project may know better than the tool --
+#: a codebase where every routine reads input, for instance, needs
+#: ``reads_input`` turned down or it drowns the real signal.
 W_NAME = 10.0
 W_NUMBER = 6.0
 W_CALLER = 3.0
@@ -90,6 +95,40 @@ W_ON_PATH = 4.0
 #: How fast the path bonus decays per call. A routine two calls from the reader
 #: is still a good candidate; one ten calls away is not.
 PATH_DECAY = 0.75
+
+#: Config key -> module constant, so a config file can override a weight
+#: without the caller having to know the constant's name.
+_WEIGHT_KEYS = {
+    "name": "W_NAME",
+    "number": "W_NUMBER",
+    "caller": "W_CALLER",
+    "callee": "W_CALLEE",
+    "reads_input": "W_READS_INPUT",
+    "defined_here": "W_DEFINED_HERE",
+    "on_path": "W_ON_PATH",
+    "path_decay": "PATH_DECAY",
+}
+
+
+class Weights:
+    """The ranking weights, resolved from defaults plus any config override.
+
+    Passed explicitly rather than read from module globals so two traces with
+    different configs cannot interfere, and so a test can pin the numbers it
+    asserts on.
+    """
+
+    __slots__ = tuple(_WEIGHT_KEYS)
+
+    def __init__(self, overrides: dict | None = None) -> None:
+        for key, const in _WEIGHT_KEYS.items():
+            setattr(self, key, globals()[const])
+        for key, value in (overrides or {}).items():
+            if key in _WEIGHT_KEYS:
+                setattr(self, key, float(value))
+
+    def as_dict(self) -> dict:
+        return {key: getattr(self, key) for key in _WEIGHT_KEYS}
 
 
 class TraceError(RuntimeError):
@@ -294,8 +333,13 @@ def _reads_input(text: str) -> bool:
 
 
 def trace(graph: callgraph.CallGraph, input_path: pathlib.Path,
-          *, limit: int = 20) -> TraceResult:
-    """Rank the routines in *graph* by how well they explain *input_path*."""
+          *, limit: int = 20, weights: Weights | None = None) -> TraceResult:
+    """Rank the routines in *graph* by how well they explain *input_path*.
+
+    *weights* defaults to the built-in values; pass ``Weights(cfg["graph"]
+    ["weights"])`` to use a project's own tuning.
+    """
+    w = weights or Weights()
     input_path = pathlib.Path(input_path)
     if not input_path.is_file():
         raise TraceError(f"no such input file: {input_path}")
@@ -328,13 +372,13 @@ def trace(graph: callgraph.CallGraph, input_path: pathlib.Path,
 
         # 1. The routine's own name appears in the input.
         if node.name.lower() in name_set:
-            cand(key).add("name", f"input names {node.name}", W_NAME)
+            cand(key).add("name", f"input names {node.name}", w.name)
 
         # 2. A number in the input appears in the routine. Compared as parsed
         #    values, not as text: the input says 1.0e-8 and the source says
         #    1.0E-8, and those are the same constant.
         if number_set & _numbers_in(text):
-            cand(key).add("number", "input constant appears here", W_NUMBER)
+            cand(key).add("number", "input constant appears here", w.number)
 
         # 3. A name from the input appears in the routine's source. This is
         #    what catches a variable the input sets, e.g. TENSION. A name that
@@ -348,12 +392,12 @@ def trace(graph: callgraph.CallGraph, input_path: pathlib.Path,
                 continue
             if re.search(r"\b" + re.escape(name) + r"\b", text, re.I):
                 cand(key).add("variable", f"input name {name} used here",
-                              W_NAME * 0.6)
+                              w.name * 0.6)
                 break
 
         # 4. The routine reads input, so it is where the values enter.
         if _reads_input(low_text):
-            cand(key).add("reads", "reads external input", W_READS_INPUT)
+            cand(key).add("reads", "reads external input", w.reads_input)
 
     # 5. "Source is available" is a modifier, not evidence. Every routine in
     #    the graph has source by definition, so scoring it on its own would
@@ -362,21 +406,21 @@ def trace(graph: callgraph.CallGraph, input_path: pathlib.Path,
     #    breaks a tie in favour of the one that can actually be edited.
     for c in candidates.values():
         if not c.node.external:
-            c.add("defined", "source is available", W_DEFINED_HERE)
+            c.add("defined", "source is available", w.defined_here)
 
     # 6. Association: a caller or callee of a strong candidate is a candidate.
     #    Done in a second pass so the first pass's scores are final.
-    strong = [c for c in candidates.values() if c.score >= W_NAME]
+    strong = [c for c in candidates.values() if c.score >= w.name]
     for c in strong:
         for caller_key in c.node.callers:
             if caller_key in graph.nodes:
                 cand(caller_key).add(
-                    "caller", f"calls {c.node.name}", W_CALLER)
+                    "caller", f"calls {c.node.name}", w.caller)
         for edge in graph.edges:
             if edge.src != c.key:
                 continue
             for t in edge.targets:
-                cand(t).add("callee", f"called by {c.node.name}", W_CALLEE)
+                cand(t).add("callee", f"called by {c.node.name}", w.callee)
 
     # 7. Data path: the wrong number enters where the input is read and travels
     #    along the calls. When the input file is bare numbers -- no names to
@@ -392,7 +436,7 @@ def trace(graph: callgraph.CallGraph, input_path: pathlib.Path,
             # d == 0 is the reader itself: the input is parsed there, so a
             # misread value is most likely to be introduced there. It gets the
             # full weight, and everything downstream decays from it.
-            weight = W_ON_PATH * (PATH_DECAY ** d)
+            weight = w.on_path * (w.path_decay ** d)
             if weight < 0.2:
                 continue
             where = ("parses the input" if d == 0

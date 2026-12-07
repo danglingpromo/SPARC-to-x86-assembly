@@ -191,8 +191,14 @@ returns a ranked list, never a single answer.
   12.0  DGTSV_WRAP               dgtsv_wrap.f:1               input name N used here; called by MAIN
 ```
 
-Full reference, including what the Makefile reader understands and what it
-deliberately does not: [`docs/CALLGRAPH.md`](docs/CALLGRAPH.md).
+The ranking weights, the scan limit and the plotly URL are tunable from
+`.f77port.json` under a `graph` section — `f77port init` writes the defaults,
+and a partial section merges over them. A typo is rejected rather than silently
+ignored, because a misspelled weight would leave the ranking wrong with no
+diagnostic.
+
+Full reference, including what the Makefile reader understands, what it
+deliberately does not, and every tunable: [`docs/CALLGRAPH.md`](docs/CALLGRAPH.md).
 
 ## What normalization does
 

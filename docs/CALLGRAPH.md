@@ -317,7 +317,65 @@ than a stated gap.
 
 ---
 
-## 7. Running on another machine
+## 7. Tuning from the config file
+
+The ranking weights, the scan limit and the plotly URL are policy, not domain
+facts, so they live in `.f77port.json` under a `graph` section. `f77port init`
+writes the defaults; a partial section merges over them, so a user who only
+wants a different CDN does not restate every weight.
+
+```json
+{
+  "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV"],
+  "graph": {
+    "max_files": 20000,
+    "plotly_cdn": "https://cdn.plot.ly/plotly-2.27.0.min.js",
+    "weights": {
+      "name": 10.0,
+      "number": 6.0,
+      "caller": 3.0,
+      "callee": 2.0,
+      "reads_input": 1.5,
+      "defined_here": 1.0,
+      "on_path": 4.0,
+      "path_decay": 0.75
+    }
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `max_files` | stop scanning after this many source files |
+| `plotly_cdn` | where the HTML page loads plotly.js from; `--plotly-js` wins |
+| `weights.name` | a name in the input matching a routine |
+| `weights.number` | a constant in the input appearing in the source |
+| `weights.caller` / `callee` | association with a strong match |
+| `weights.reads_input` | the routine reads external input |
+| `weights.defined_here` | tie-breaker: the source can actually be edited |
+| `weights.on_path` | bonus for being on the data path out of a reader |
+| `weights.path_decay` | how fast that bonus decays per call (≤ 1.0) |
+
+A typo is rejected rather than ignored: `graph.weights.nmae` is a configuration
+error, because a silently ignored weight would leave the ranking wrong with no
+diagnostic. `path_decay` above 1.0 is also rejected — distance would then
+*increase* the score.
+
+A codebase where every routine reads input needs `reads_input` turned down, or
+that evidence drowns the real signal:
+
+```json
+{ "graph": { "weights": { "reads_input": 0.0 } } }
+```
+
+`graph` and `trace` work without a config file at all — they do not need the
+Sun flags, so they run in a directory that has never been through
+`f77port init`. A config that exists but cannot be parsed is reported and
+ignored rather than stopping a read-only scan.
+
+---
+
+## 8. Running on another machine
 
 The tool has no third-party dependencies, so it runs anywhere Python 3.8-3.11
 does. Two ways to use it on a machine where you do not want to install it:

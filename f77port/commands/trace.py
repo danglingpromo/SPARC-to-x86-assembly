@@ -72,6 +72,9 @@ how the ranking works:
     sp.add_argument("--files-only", action="store_true",
                     help="print just the file paths, one per line, for "
                          "piping into an editor or a script")
+    sp.add_argument("--config", metavar="FILE",
+                    help="read settings from FILE instead of auto-finding "
+                         ".f77port.json")
     sp.set_defaults(func=run)
 
 
@@ -133,12 +136,42 @@ def _routine_from_entry(entry: dict, file: pathlib.Path):
     return routine
 
 
+def _graph_settings(args: argparse.Namespace) -> dict:
+    """The ``graph`` section of the config, or the defaults.
+
+    A missing config is normal: ``trace`` does not need the Sun flags, so it
+    must work in a directory that has never been through ``f77port init``.
+    """
+    from .. import config as config_mod
+
+    if getattr(args, "config", None):
+        path = pathlib.Path(args.config)
+        if not path.is_file():
+            raise config_mod.ConfigError(f"config file not found: {path}")
+        return config_mod.validate(config_mod.load_config(path))["graph"]
+    found = config_mod.find_config(".")
+    if found is None:
+        return config_mod.validate({})["graph"]
+    try:
+        return config_mod.validate(config_mod.load_config(found))["graph"]
+    except config_mod.ConfigError:
+        print(f"{PROG}: ignoring unreadable config {found}", file=sys.stderr)
+        return config_mod.validate({})["graph"]
+
+
 def run(args: argparse.Namespace) -> int:
     """Build or load the graph, rank the candidates, and report."""
     input_path = pathlib.Path(args.input)
     if not input_path.is_file():
         print(f"{PROG}: no such input file: {input_path}", file=sys.stderr)
         return 2
+
+    from .. import config as config_mod
+    try:
+        settings = _graph_settings(args)
+    except config_mod.ConfigError as exc:
+        print(f"{PROG}: configuration error: {exc}", file=sys.stderr)
+        return 5
 
     try:
         if args.graph:
@@ -156,7 +189,8 @@ def run(args: argparse.Namespace) -> int:
             graph = callgraph.build(
                 roots,
                 follow_makefile=not args.no_makefile,
-                extra_dirs=[pathlib.Path(p) for p in args.also])
+                extra_dirs=[pathlib.Path(p) for p in args.also],
+                limit=settings["max_files"])
     except (callgraph.GraphError, OSError) as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return 2
@@ -166,7 +200,9 @@ def run(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        result = trace_mod.trace(graph, input_path, limit=max(args.show, 20))
+        result = trace_mod.trace(
+            graph, input_path, limit=max(args.show, 20),
+            weights=trace_mod.Weights(settings["weights"]))
     except trace_mod.TraceError as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return 2

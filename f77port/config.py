@@ -15,8 +15,20 @@ The config file records everything the tool must not guess:
       "sparc_mode": "v9",            # v8 | v8plus | v9
       "sparc_bits": 64,              # 32 | 64
       "compiler": "gfortran",
-      "extra_compiler_flags": []
+      "extra_compiler_flags": [],
+      "graph": {                     # call-graph feature; all optional
+        "max_files": 20000,
+        "plotly_cdn": "https://cdn.plot.ly/plotly-2.27.0.min.js",
+        "weights": {"name": 10.0, "number": 6.0, "caller": 3.0,
+                    "callee": 2.0, "reads_input": 1.5,
+                    "defined_here": 1.0, "on_path": 4.0,
+                    "path_decay": 0.75}
+      }
     }
+
+The ``graph`` section is policy, not a domain fact, so it is overridable. The
+language tables (Fortran intrinsics, C keywords, the Makefile grammar) stay in
+code: a user editing those would be describing a different language.
 """
 
 from __future__ import annotations
@@ -74,12 +86,40 @@ PRESETS = {
 DEFAULT_PRESET = "solaris9-32"
 
 SPARC_MODES = ("v8", "v8plus", "v9")
+
+#: Defaults for the call-graph feature. These are policy, not domain facts, so
+#: they are overridable from the config file. The language tables (intrinsics,
+#: C keywords, Makefile grammar) stay in code: they are definitions, and a user
+#: editing them would be describing a different language.
+GRAPH_DEFAULTS = {
+    # How many source files a scan will read before giving up. A tree larger
+    # than this is not a port candidate.
+    "max_files": 20000,
+    # plotly.js location. An air-gapped machine points this at a local file
+    # (or uses --plotly-js, which wins over this).
+    "plotly_cdn": "https://cdn.plot.ly/plotly-2.27.0.min.js",
+    # Trace ranking weights. The absolute values do not matter; the ordering
+    # does. Exposed because a project may know better than the defaults --
+    # e.g. a codebase where every routine reads input.
+    "weights": {
+        "name": 10.0,
+        "number": 6.0,
+        "caller": 3.0,
+        "callee": 2.0,
+        "reads_input": 1.5,
+        "defined_here": 1.0,
+        "on_path": 4.0,
+        "path_decay": 0.75,
+    },
+}
+
 MINIMAL_CONFIG = {
     "sun_flags": ["-g", "-O", "-KPIC", "-DSYSV"],
     "sparc_mode": "v8plus",
     "sparc_bits": 32,
     "compiler": "gfortran",
     "extra_compiler_flags": [],
+    "graph": GRAPH_DEFAULTS,
 }
 
 
@@ -147,6 +187,68 @@ def validate(data: dict) -> dict:
     if not isinstance(extra, list):
         raise ConfigError("extra_compiler_flags must be a list")
     out["extra_compiler_flags"] = [str(x) for x in extra]
+    out["graph"] = _validate_graph(out.get("graph"))
+    return out
+
+
+def _validate_graph(raw: object) -> dict:
+    """Merge a user's ``graph`` section over the defaults and check it.
+
+    A partial section is normal -- a user who only wants a different plotly URL
+    should not have to restate every weight. Unknown keys are rejected rather
+    than ignored: a typo in a weight name would otherwise silently do nothing,
+    and the ranking would be wrong with no diagnostic.
+    """
+    out = {
+        "max_files": GRAPH_DEFAULTS["max_files"],
+        "plotly_cdn": GRAPH_DEFAULTS["plotly_cdn"],
+        "weights": dict(GRAPH_DEFAULTS["weights"]),
+    }
+    if raw is None:
+        return out
+    if not isinstance(raw, dict):
+        raise ConfigError("graph must be an object")
+
+    unknown = set(raw) - set(out)
+    if unknown:
+        raise ConfigError(
+            f"graph: unknown key(s) {', '.join(sorted(unknown))}; "
+            f"known: {', '.join(sorted(out))}")
+
+    if "max_files" in raw:
+        value = raw["max_files"]
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise ConfigError("graph.max_files must be a positive integer")
+        out["max_files"] = value
+
+    if "plotly_cdn" in raw:
+        value = raw["plotly_cdn"]
+        if not isinstance(value, str) or not value.strip():
+            raise ConfigError("graph.plotly_cdn must be a non-empty string")
+        out["plotly_cdn"] = value
+
+    if "weights" in raw:
+        weights = raw["weights"]
+        if not isinstance(weights, dict):
+            raise ConfigError("graph.weights must be an object")
+        unknown = set(weights) - set(out["weights"])
+        if unknown:
+            raise ConfigError(
+                f"graph.weights: unknown key(s) {', '.join(sorted(unknown))}; "
+                f"known: {', '.join(sorted(out['weights']))}")
+        for key, value in weights.items():
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                raise ConfigError(f"graph.weights.{key} must be a number")
+            if value < 0:
+                raise ConfigError(f"graph.weights.{key} must not be negative")
+            out["weights"][key] = float(value)
+        # A decay of 1.0 or more means distance never reduces the score, so
+        # every routine downstream of a reader ties. That is almost certainly
+        # not what the user meant.
+        if out["weights"]["path_decay"] > 1.0:
+            raise ConfigError(
+                "graph.weights.path_decay must be at most 1.0 "
+                "(a larger value makes distance increase the score)")
     return out
 
 

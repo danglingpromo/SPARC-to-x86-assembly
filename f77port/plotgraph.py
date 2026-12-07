@@ -296,19 +296,23 @@ def figure(graph: callgraph.CallGraph, title: str = "call graph") -> dict:
 
 def write_html(graph: callgraph.CallGraph, out: pathlib.Path,
                title: str = "call graph",
-               plotly_js: pathlib.Path | None = None) -> pathlib.Path:
+               plotly_js: pathlib.Path | None = None,
+               plotly_cdn: str | None = None) -> pathlib.Path:
     """Write the page to *out* and return the path.
 
     *plotly_js* inlines a local copy of plotly.js instead of linking the CDN,
     which is what an air-gapped machine needs. The file is copied verbatim into
     a ``<script>`` block.
+
+    *plotly_cdn* overrides the default CDN URL, for a machine that mirrors it
+    internally. ``plotly_js`` wins when both are given.
     """
     fig = figure(graph, title)
     if plotly_js is not None:
         js = pathlib.Path(plotly_js).read_text(errors="replace")
         src = "data:text/javascript;base64," + _b64(js)
     else:
-        src = PLOTLY_CDN
+        src = plotly_cdn or PLOTLY_CDN
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(_html(fig, title, src))
     return out

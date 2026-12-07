@@ -66,8 +66,12 @@ outputs:
                          "(for a machine with no network)")
     sp.add_argument("--json", action="store_true",
                     help="print the document as JSON on stdout")
-    sp.add_argument("--limit", type=int, default=callgraph.MAX_FILES,
-                    metavar="N", help="stop after N source files")
+    sp.add_argument("--limit", type=int, default=None, metavar="N",
+                    help="stop after N source files (default: graph.max_files "
+                         "from the config, or 20000)")
+    sp.add_argument("--config", metavar="FILE",
+                    help="read settings from FILE instead of auto-finding "
+                         ".f77port.json")
     sp.set_defaults(func=run)
 
 
@@ -124,6 +128,34 @@ def document(graph: callgraph.CallGraph, roots: list[str]) -> dict:
     }
 
 
+def _graph_settings(args: argparse.Namespace) -> dict:
+    """The ``graph`` section of the config, or the defaults.
+
+    A missing or unreadable config is not an error here: ``graph`` does not
+    need the Sun flags, so it must work in a directory that has never been
+    through ``f77port init``. Only an explicitly named ``--config`` that cannot
+    be read is fatal.
+    """
+    from .. import config as config_mod
+
+    if getattr(args, "config", None):
+        path = pathlib.Path(args.config)
+        if not path.is_file():
+            raise config_mod.ConfigError(f"config file not found: {path}")
+        return config_mod.validate(
+            config_mod.load_config(path))["graph"]
+    found = config_mod.find_config(".")
+    if found is None:
+        return config_mod.validate({})["graph"]
+    try:
+        return config_mod.validate(config_mod.load_config(found))["graph"]
+    except config_mod.ConfigError:
+        # A broken config must not stop a read-only scan; the defaults are
+        # still a useful answer, and the user is told.
+        print(f"{PROG}: ignoring unreadable config {found}", file=sys.stderr)
+        return config_mod.validate({})["graph"]
+
+
 def run(args: argparse.Namespace) -> int:
     """Build the graph, then write whichever outputs were asked for."""
     roots = [pathlib.Path(r) for r in args.roots]
@@ -132,12 +164,21 @@ def run(args: argparse.Namespace) -> int:
             print(f"{PROG}: not a directory: {r}", file=sys.stderr)
             return 2
 
+    from .. import config as config_mod
+    try:
+        settings = _graph_settings(args)
+    except config_mod.ConfigError as exc:
+        print(f"{PROG}: configuration error: {exc}", file=sys.stderr)
+        return 5
+
+    limit = args.limit if args.limit is not None else settings["max_files"]
+
     try:
         graph = callgraph.build(
             roots,
             follow_makefile=not args.no_makefile,
             extra_dirs=[pathlib.Path(p) for p in args.also],
-            limit=args.limit)
+            limit=limit)
     except callgraph.GraphError as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return 2
@@ -165,7 +206,8 @@ def run(args: argparse.Namespace) -> int:
                 graph, pathlib.Path(args.html),
                 title=f"call graph: {', '.join(args.roots)}",
                 plotly_js=(pathlib.Path(args.plotly_js)
-                           if args.plotly_js else None))
+                           if args.plotly_js else None),
+                plotly_cdn=settings["plotly_cdn"])
         except plotgraph.PlotError as exc:
             print(f"{PROG}: {exc}", file=sys.stderr)
             return 2
