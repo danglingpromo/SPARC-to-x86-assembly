@@ -106,11 +106,13 @@ class TestGraphCommand:
         # A total that moved between runs says nothing about which tree moved.
         assert "routines  (" in out
 
-    def test_digest_is_one_line(self, run_cli, project):
+    def test_digest_prints_a_typeable_code(self, run_cli, project):
         code, out, _ = run_cli(["graph", str(project), "--digest"])
         assert code == 0
-        assert len(out.strip().splitlines()) == 1
-        assert "sha=" in out
+        first = out.strip().splitlines()[0]
+        # Four groups of four, from an alphabet with no confusable characters.
+        assert len(first) == 19 and first.count("-") == 3
+        assert not set(first) & set("ILOUilou")
 
     def test_digest_writes_no_files(self, run_cli, project):
         before = {p.name for p in project.iterdir()}
@@ -148,6 +150,35 @@ class TestGraphCommand:
             "      SUBROUTINE OTHER(N)\n      INTEGER N\n      END\n")
         _, after, _ = run_cli(["graph", str(project), "--digest"])
         assert before != after
+
+    def test_check_accepts_the_matching_code(self, run_cli, project):
+        _, out, _ = run_cli(["graph", str(project), "--digest"])
+        code = out.strip().splitlines()[0]
+        status, out, _ = run_cli(["graph", str(project), "--check", code])
+        assert status == 0
+        assert "match" in out
+
+    def test_check_accepts_a_code_typed_with_confusables(self, run_cli,
+                                                         project):
+        """A person reading a screen types O for 0 and I or L for 1. Crockford
+        base32 exists so that still matches."""
+        _, out, _ = run_cli(["graph", str(project), "--digest"])
+        code = out.strip().splitlines()[0]
+        typed = code.lower().replace("-", " ")
+        typed = typed.replace("0", "o").replace("1", "i")
+        status, _, _ = run_cli(["graph", str(project), "--check", typed])
+        assert status == 0
+
+    def test_check_rejects_a_different_code(self, run_cli, project):
+        status, out, _ = run_cli(["graph", str(project), "--check",
+                                  "AAAA-BBBB-CCCC-DDDD"])
+        assert status == 1
+        assert "DIFFERENT" in out
+
+    def test_check_rejects_a_code_of_the_wrong_length(self, run_cli, project):
+        status, _, err = run_cli(["graph", str(project), "--check", "ABC"])
+        assert status == 2
+        assert "16 characters" in err
 
     def test_no_makefile_flag(self, run_cli, project):
         code, _, _ = run_cli(["graph", str(project), "--no-makefile",

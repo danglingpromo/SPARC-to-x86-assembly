@@ -78,8 +78,11 @@ outputs:
     sp.add_argument("--digest", action="store_true",
                     help="print a short fingerprint of the graph and exit; "
                          "two machines that scanned the same tree print the "
-                         "same line, so a difference can be compared without "
+                         "same code, so a difference can be compared without "
                          "moving the data")
+    sp.add_argument("--check", metavar="CODE",
+                    help="compare the graph against a code printed by "
+                         "--digest elsewhere; exits 0 if they match, 1 if not")
     sp.set_defaults(func=run)
 
 
@@ -164,19 +167,57 @@ def _graph_settings(args: argparse.Namespace) -> dict:
         return config_mod.validate({})["graph"]
 
 
+#: Crockford base32. It omits I, L, O and U, so the four characters a person
+#: most often mistypes -- 0/O, 1/I/l -- cannot be confused, and no code spells
+#: a rude word. That is the whole reason to use it over hex.
+_CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+#: Characters a reader may type for one they misread. Crockford's own rule.
+_CONFUSABLE = str.maketrans({"O": "0", "I": "1", "L": "1", "U": "V"})
+
+#: Length of the code in characters. 16 characters is 80 bits, which is far
+#: more than enough to tell two graphs apart, and short enough to type.
+CODE_LEN = 16
+
+
+def _code(blob: str) -> str:
+    """A fixed-length code a person can read off a screen and type back.
+
+    Grouped in fours because a run of sixteen characters is hard to keep your
+    place in. The grouping is cosmetic: :func:`normalise_code` strips it.
+    """
+    import hashlib
+
+    digest = hashlib.sha256(blob.encode()).digest()
+    # 16 characters x 5 bits = 80 bits, so the first ten bytes are enough.
+    bits = int.from_bytes(digest[:10], "big")
+    chars = [_CROCKFORD[(bits >> (5 * i)) & 31] for i in range(CODE_LEN)]
+    code = "".join(reversed(chars))
+    return "-".join(code[i:i + 4] for i in range(0, CODE_LEN, 4))
+
+
+def normalise_code(text: str) -> str:
+    """A typed code in canonical form, so a misread character still matches.
+
+    Dashes, spaces and case are ignored, and the characters Crockford says are
+    confusable are folded: ``O`` to ``0``, ``I`` and ``L`` to ``1``.
+    """
+    cleaned = "".join(ch for ch in text.upper() if ch.isalnum())
+    cleaned = cleaned.translate(_CONFUSABLE)
+    return "-".join(cleaned[i:i + 4] for i in range(0, len(cleaned), 4))
+
+
 def digest(graph: callgraph.CallGraph) -> dict:
     """A fingerprint of the graph that does not depend on where it was built.
 
-    Two machines that scanned the same tree must print the same line, so the
+    Two machines that scanned the same tree must print the same code, so the
     absolute paths are dropped and only the file's name is kept. Everything is
     sorted, because directory iteration order is not stable across filesystems.
 
     The counts alone are not enough to tell "the same graph" from "a graph with
-    the same size", so there is a hash of the whole structure as well. When the
+    the same size", so the code covers the whole structure as well. When the
     counts differ, the per-repo breakdown says which tree moved.
     """
-    import hashlib
-
     routines = sorted(
         (n.name, n.file.name, n.lang, n.external,
          tuple(sorted(n.calls)))
@@ -194,17 +235,46 @@ def digest(graph: callgraph.CallGraph) -> dict:
         "unresolved": len(set(graph.unresolved)),
         "files": stats["files"],
         "repos": stats["repos"],
-        "sha": hashlib.sha256(blob.encode()).hexdigest()[:16],
+        "code": _code(blob),
     }
 
 
 def _print_digest(graph: callgraph.CallGraph) -> None:
-    """One line, so it can be read off a screen and typed back."""
+    """The code on its own line, then the counts that explain it.
+
+    The code is first and alone so it can be read off a screen and typed back
+    without picking it out of a line of text.
+    """
     d = digest(graph)
+    print(d["code"])
     print(f"routines={d['routines']} defined={d['defined']} "
           f"external={d['external']} calls={d['calls']} "
           f"resolved={d['resolved']} unresolved={d['unresolved']} "
-          f"files={d['files']} repos={d['repos']} sha={d['sha']}")
+          f"files={d['files']} repos={d['repos']}")
+
+
+def _check(graph: callgraph.CallGraph, typed: str) -> int:
+    """Compare the graph against a code typed from another machine.
+
+    The exit status is the answer, so this can be used in a script: 0 means the
+    two graphs are the same, 1 means they are not. The counts are printed
+    either way, because "different" is only useful with the numbers beside it.
+    """
+    d = digest(graph)
+    want = normalise_code(typed)
+    if len(want.replace("-", "")) != CODE_LEN:
+        print(f"{PROG}: a code is {CODE_LEN} characters, got "
+              f"{len(want.replace('-', ''))}", file=sys.stderr)
+        return 2
+    same = want == d["code"]
+    print(f"{'match' if same else 'DIFFERENT'}: {d['code']}")
+    if not same:
+        print(f"  typed: {want}")
+    print(f"routines={d['routines']} defined={d['defined']} "
+          f"external={d['external']} calls={d['calls']} "
+          f"resolved={d['resolved']} unresolved={d['unresolved']} "
+          f"files={d['files']} repos={d['repos']}")
+    return 0 if same else 1
 
 
 def run(args: argparse.Namespace) -> int:
@@ -247,6 +317,9 @@ def run(args: argparse.Namespace) -> int:
     if args.digest:
         _print_digest(graph)
         return 0
+
+    if args.check:
+        return _check(graph, args.check)
 
     doc = document(graph, args.roots)
 
