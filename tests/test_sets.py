@@ -131,12 +131,19 @@ class TestRenderWording:
 
 
 class TestAnalyzeCli:
-    def test_pass_prints_report_and_json(self, setdir, run_cli):
+    def test_pass_prints_json_only(self, setdir, run_cli):
+        """--json means the document is the whole of stdout. Printing the
+        human report first made the output unparseable."""
         code, out, err = run_cli(["analyze", str(setdir), "t", SUN, "--json"])
         assert code == 0, out + err
-        assert "VERDICT: PASS" in out
+        assert "VERDICT: PASS" not in out
         assert '"verdict": "PASS"' in out
         assert (setdir / "t.new.x86.s").is_file()
+
+    def test_pass_prints_the_report_without_json(self, setdir, run_cli):
+        code, out, err = run_cli(["analyze", str(setdir), "t", SUN])
+        assert code == 0, out + err
+        assert "VERDICT: PASS" in out
 
     def test_help_documents_the_suffix_convention(self, run_cli):
         code, out, _ = run_cli(["analyze", "--help"])

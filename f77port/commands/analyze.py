@@ -159,7 +159,10 @@ def run(args: argparse.Namespace) -> int:
                             no_compiler=getattr(res, "no_compiler", False)))
     elif args.receipt:
         print(sets_mod.receipt(res))
-    else:
+    elif not args.json:
+        # --json means "the document is the whole of stdout". Printing the
+        # human report first made the output unparseable, which defeats the
+        # point of asking for JSON.
         print(sets_mod.render(res))
 
     # The numeric result, when a reference was saved from the target machine.
