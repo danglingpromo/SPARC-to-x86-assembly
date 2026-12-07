@@ -254,3 +254,35 @@ class TestCollapsiblePanel:
         html = tmp_path / "g.html"
         plotgraph.write_html(g, html)
         assert 'id="toggle"' not in html.read_text()
+
+
+class TestPlotReadiness:
+    """newPlot is asynchronous. Reacting before it resolves throws "cannot read
+    properties of dimensions", which is what happened on the slower machine.
+    """
+
+    def _page(self, tmp_path):
+        g = chain(tmp_path, plotgraph.FOCUS_THRESHOLD + 20)
+        html = tmp_path / "g.html"
+        plotgraph.write_html(g, html)
+        return html.read_text()
+
+    def test_the_newplot_promise_is_kept(self, tmp_path):
+        assert "window.__plotReady = Plotly.newPlot" in self._page(tmp_path)
+
+    def test_the_focus_script_waits_for_it(self, tmp_path):
+        assert "window.__plotReady" in self._page(tmp_path)
+        assert "ready.then(start, start)" in self._page(tmp_path)
+
+    def test_a_click_before_ready_is_queued(self, tmp_path):
+        assert "pending = key" in self._page(tmp_path)
+
+    def test_the_queued_click_wins_over_the_default(self, tmp_path):
+        assert "if (pending)" in self._page(tmp_path)
+
+    def test_the_first_draw_is_not_immediate(self, tmp_path):
+        """The old code called draw() at the end of the script, before the
+        promise could resolve."""
+        page = self._page(tmp_path)
+        assert "if (busiest) { current = busiest; draw(busiest.k); }\n})();" \
+            not in page

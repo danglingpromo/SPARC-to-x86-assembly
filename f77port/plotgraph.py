@@ -413,7 +413,11 @@ def _html(fig: dict, title: str, plotly_src: str,
 {panel_html}
 <script>
   var fig = {payload};
-  Plotly.newPlot("plot", fig.data, fig.layout,
+  // newPlot is asynchronous. Calling Plotly.react before it resolves throws
+  // "cannot read properties of dimensions" because the div has no _fullLayout
+  // yet -- which is what happened on the slower machine. The focus script
+  // waits for this promise instead of running on its own.
+  window.__plotReady = Plotly.newPlot("plot", fig.data, fig.layout,
                  {{responsive: true, displaylogo: false}});
 </script>
 <script>
@@ -439,6 +443,8 @@ _FOCUS_JS = r"""
 
   var DEPTH = 2, FANOUT = 40;
   var COLOURS = {fortran: "#1f77b4", c: "#ff7f0e", external: "#9e9e9e"};
+  //: A draw requested before the first newPlot resolved.
+  var pending = null;
 
   function neighbourhood(key) {
     var seen = {}; seen[key] = 1;
@@ -528,6 +534,12 @@ _FOCUS_JS = r"""
       marker: {size: size, color: colour,
                line: {width: 1, color: "#333"}}});
 
+    // A click can arrive before the first newPlot resolves. Queue it rather
+    // than throwing: react on an uninitialised div is the "dimensions" error.
+    if (!window.__plotReady || !window.__plotReady.then) {
+      pending = key;
+      return;
+    }
     Plotly.react("plot", traces, {
       title: {text: byKey[key].n + "  <sup>" + list.length + " routines within " +
                      DEPTH + " hops</sup>"},
@@ -638,9 +650,25 @@ _FOCUS_JS = r"""
   q.oninput = function () { renderList(q.value); };
   q.onkeyup = function () { renderList(q.value); };
   renderList("");
-  // Start on the busiest routine so the page is not blank.
-  var busiest = DATA.nodes.slice().sort(function (a, b) { return b.c - a.c; })[0];
-  if (busiest) { current = busiest; draw(busiest.k); }
+
+  // Wait for the initial newPlot to finish before drawing over it. Plotly.react
+  // on a div that has no layout yet throws "cannot read properties of
+  // dimensions", and on a slow machine the promise has not resolved by the
+  // time this script runs.
+  function start() {
+    // Start on the busiest routine so the page is not blank, unless a click
+    // already asked for something else.
+    if (pending) { var k = pending; pending = null; draw(k); return; }
+    var busiest = DATA.nodes.slice()
+      .sort(function (a, b) { return b.c - a.c; })[0];
+    if (busiest) { current = busiest; draw(busiest.k); }
+  }
+  var ready = window.__plotReady;
+  if (ready && typeof ready.then === "function") {
+    ready.then(start, start);
+  } else {
+    start();
+  }
 })();
 """
 
