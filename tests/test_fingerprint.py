@@ -341,3 +341,131 @@ class TestDescribe:
         text = fp.describe(fp.encode(rep))
         assert "empty=sparc" in text
         assert "build-log=sparc" in text
+
+# --------------------------------------------------------------------------
+# The guards and the describe() fields that only a specific report reaches
+# --------------------------------------------------------------------------
+
+class TestPaddingGuard:
+    """A code whose last character is wrong decodes to a different report.
+
+    The padding bits are the only thing that catches it, so the guard is
+    asserted rather than assumed.
+    """
+
+    def test_a_code_with_a_wrong_last_character_is_rejected(self):
+        good = fp.encode(make_report(x86={"FADD": 1}))
+        alphabet = fp._ALPHABET
+        last = good[-1]
+        wrong = alphabet[(alphabet.index(last) + 1) % len(alphabet)]
+        bad = good[:-1] + wrong
+        with pytest.raises(ValueError):
+            fp.decode(bad)
+
+    def test_a_code_with_no_padding_is_accepted(self):
+        # _PAD is a module constant; when it is zero the guard is a no-op.
+        assert fp.decode(fp.encode(make_report(x86={"FADD": 1})))
+
+
+class TestCap:
+    @pytest.mark.parametrize("value,expected", [
+        (0, 0), (5, 5), (255, 255), (300, 255), (-4, 0),
+    ])
+    def test_a_number_is_clamped(self, value, expected):
+        assert fp.FingerprintCodec.cap(value) == expected
+
+    @pytest.mark.parametrize("value", [None, "x", object()])
+    def test_a_non_number_is_zero(self, value):
+        assert fp.FingerprintCodec.cap(value) == 0
+
+
+class TestVerdictOf:
+    def test_no_report_is_unknown(self):
+        assert fp.FingerprintCodec.verdict_of(None) == "unknown"
+
+    def test_an_empty_report_is_empty(self):
+        rep = make_report(x86={"FADD": 1}, empty=True, empty_side="sparc")
+        assert fp.FingerprintCodec.verdict_of(rep) == "EMPTY"
+
+    def test_a_passing_report_is_pass(self, passing):
+        assert fp.FingerprintCodec.verdict_of(passing) == "PASS"
+
+
+class TestWorstClass:
+    def test_no_report_is_no_class(self):
+        assert fp.FingerprintCodec.worst_class(None) == fp._NO_CLASS
+
+    def test_no_deviations_is_no_class(self):
+        rep = make_report(x86={"FADD": 1})
+        assert fp.FingerprintCodec.worst_class(rep) == fp._NO_CLASS
+
+    def test_an_unknown_class_name_is_no_class(self):
+        rep = make_report(x86={"FADD": 1}, deviations={"zebra": 0.5})
+        assert fp.FingerprintCodec.worst_class(rep) == fp._NO_CLASS
+
+    def test_the_largest_deviation_wins(self):
+        rep = make_report(x86={"FADD": 1},
+                          deviations={"fadd": 0.1, "fcom": 0.9})
+        assert fp.FingerprintCodec.worst_class(rep) == \
+            fp.CLASS_ORDER.index("FCOM")
+
+
+class TestDescribeFields:
+    """Every optional field must be printable, or a diagnosis is lost."""
+
+    def test_swapped_is_named(self):
+        rep = make_report(x86={"FADD": 1}, swapped="sparc-is-x86")
+        assert "swapped=" in fp.describe(fp.encode(rep))
+
+    def test_wrong_language_is_named(self):
+        rep = make_report(x86={"FADD": 1}, wrong_lang="sparc")
+        assert "not-asm=" in fp.describe(fp.encode(rep))
+
+    def test_binary_is_named(self):
+        rep = make_report(x86={"FADD": 1}, binary="x86")
+        assert "not-text=" in fp.describe(fp.encode(rep))
+
+    def test_no_fp_is_named(self):
+        rep = make_report(x86={"FADD": 1}, no_fp=True)
+        assert "nofp=1" in fp.describe(fp.encode(rep))
+
+    def test_candidates_are_named(self):
+        rep = make_report(x86={"FADD": 1})
+        assert "nearby=" in fp.describe(fp.encode(rep, cands=3))
+
+    def test_no_compiler_is_named(self):
+        rep = make_report(x86={"FADD": 1})
+        assert "no-compiler=1" in fp.describe(fp.encode(rep, no_compiler=True))
+
+    def test_only_in_sparc_is_named(self):
+        rep = make_report({"FADD": 1}, {"FADD": 1}, only_in_sparc=["fcom"])
+        assert "only-sparc=FCOM" in fp.describe(fp.encode(rep))
+
+    def test_only_in_x86_is_named(self):
+        rep = make_report({"FADD": 1}, {"FADD": 1}, only_in_x86=["fcom"])
+        assert "only-x86=FCOM" in fp.describe(fp.encode(rep))
+
+
+class TestFirstTokenFallbacks:
+    """A wrapper script names its status field however it likes.
+
+    The table cannot list every spelling, so a leading ``<word>_rc=`` is
+    treated as a build command and a token that merely *starts* with a known
+    word is bucketed by that word.
+    """
+
+    @pytest.mark.parametrize("token,bucket", [
+        ("compiling-foo", "build-cmd"),
+        ("subroutine_x", "fortran"),
+        (".file2", "asm"),
+        ("sparc_compiler_rc=0", "build-cmd"),
+        ("x86_rc=0", "build-cmd"),
+        ("rc=0", "build-cmd"),
+        ("status=1", "build-cmd"),
+        ("result=0", "build-cmd"),
+        ("zebra", ""),
+    ])
+    def test_the_fallback_buckets(self, token, bucket):
+        rep = make_report(x86={"FADD": 1}, empty=True, empty_side="sparc",
+                          first_token=token)
+        assert roundtrip(rep)["first_token"] == bucket

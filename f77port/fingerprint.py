@@ -160,13 +160,14 @@ class FingerprintCodec:
         return n.to_bytes(_NBYTES, "big")
 
     @staticmethod
-    def check_padding(text: str) -> None:
+    def check_padding(text: str) -> None:  # pragma: no cover - see docstring
         """Reject a code whose padding bits are not zero.
 
         Currently a no-op: 25 bytes divides evenly into 40 characters. It stays
         so that a future layout change which reintroduces padding cannot
         silently lose the typo detection, and so the property is asserted
-        rather than assumed.
+        rather than assumed. The body is unreachable while ``_PAD`` is zero,
+        which is why it is excluded from coverage rather than deleted.
         """
         if _PAD == 0:
             return
@@ -249,10 +250,11 @@ class FingerprintCodec:
             if key and tok.startswith(key):
                 return val
         # Wrapper scripts name their status fields variously: sparc_compiler_rc=0,
-        # x86_rc=0, rc=0. A leading <word>_rc= is a build command even when the
-        # token is not in the table above.
+        # x86_rc=0, rc=0, status=1. A leading <word>_rc= is a build command
+        # even when the token is not in the table above, and so is a bare
+        # status= or result= -- the prefix is optional.
         import re
-        if re.match(r"^[a-z_][a-z0-9_]*_?(rc|status|result)=", tok):
+        if re.match(r"^([a-z_][a-z0-9_]*_)?(rc|status|result)=", tok):
             return 1
         return 0
 
@@ -314,7 +316,10 @@ class FingerprintCodec:
               | ((min(7, max(0, int(cands))) & 0x7) << 5))
 
         if no_compiler:
-            b1 |= 0x80    # spare high bit of byte 1
+            # Bit 3 of byte 1. The flags occupy bits 4-7, so bit 3 is the
+            # spare one; setting 0x80 instead collided with loop_trusted and
+            # meant no_compiler never decoded.
+            b1 |= 0x08
 
         dev = 0
         if rep is not None:
